@@ -3490,7 +3490,7 @@ function ServiceVendorsPage({ vendors, vendorServices, search, onSearch, selecte
           service.customerName,
           vendorServiceProduct(service),
           service.customerNumber,
-          service.returnOutcome === "Not repaired" ? "Refund" : service.status,
+          service.returnOutcome === "Not repaired" ? "Refund" : (service.status === "Returned" ? "Delivered" : service.status),
           service.deliveryDate ? dateLabel(service.deliveryDate) : "—",
           service.deliveryCustomer || "—",
           pdfMoney(service.returnOutcome === "Not repaired" ? 0 : service.serviceCharge),
@@ -3519,7 +3519,7 @@ function ServiceVendorsPage({ vendors, vendorServices, search, onSearch, selecte
         <div className="table-toolbar">
           <label className="table-search"><Search size={16} /><input value={serviceSearch} onChange={(event) => setServiceSearch(event.target.value)} placeholder="Search bill, customer, product or phone…" /></label>
           <div className="table-filters">
-            <label className="select-wrap"><Filter size={15} /><select aria-label="Filter vendor services by status" value={serviceStatusFilter} onChange={(event) => setServiceStatusFilter(event.target.value)}><option>All statuses</option>{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => <option key={status}>{status}</option>)}<option>Refund</option></select><ChevronDown size={14} /></label>
+            <label className="select-wrap"><Filter size={15} /><select aria-label="Filter vendor services by status" value={serviceStatusFilter} onChange={(event) => setServiceStatusFilter(event.target.value)}><option>All statuses</option>{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => <option key={status} value={status}>{status === "Returned" ? "Delivered" : status}</option>)}<option>Refund</option></select><ChevronDown size={14} /></label>
             <div className="date-range compact-date-range"><label>From<input aria-label="Vendor services from date" className="input date-filter" type="date" value={serviceFrom} onChange={(event) => setServiceFrom(event.target.value)} /></label><label>To<input aria-label="Vendor services to date" className="input date-filter" type="date" value={serviceTo} onChange={(event) => setServiceTo(event.target.value)} /></label></div>
             <label className="select-wrap"><span>Sort</span><select aria-label="Sort vendor services" value={serviceSortBy} onChange={(event) => setServiceSortBy(event.target.value)}><option value="date-desc">Newest</option><option value="date-asc">Oldest</option><option value="charge-desc">Highest charge</option><option value="charge-asc">Lowest charge</option></select><ChevronDown size={14} /></label>
             <span className="table-results">{filteredVendorServices.length} of {servicesForVendor.length} services</span>
@@ -3532,7 +3532,7 @@ function ServiceVendorsPage({ vendors, vendorServices, search, onSearch, selecte
             <td>{service.customerName}</td>
             <td><strong>{vendorServiceProduct(service)}</strong></td>
             <td>{service.customerNumber}</td>
-            <td>{service.returnOutcome === "Not repaired" ? <StatusBadge status="Refund" /> : <select className={`status-select status-${statusClass(service.status)}`} value={service.status} disabled={!canEdit || service.status === "Returned" || service.returnOutcome === "Not repaired"} aria-label={`Update status for ${service.serviceNumber}`} title={service.status === "Returned" || service.returnOutcome === "Not repaired" ? "This vendor service has already been returned and its status is locked." : undefined} onChange={(event) => { if (event.target.value === "__not_repaired__") onMarkNotRepaired(service); else onStatusChange(service, event.target.value as ServiceStatus); }}>{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => <option key={status}>{status}</option>)}<option value="__not_repaired__">Not repaired · Return device</option></select>}</td>
+            <td>{service.returnOutcome === "Not repaired" ? <StatusBadge status="Refund" /> : <select className={`status-select status-${statusClass(service.status)}`} value={service.status} disabled={!canEdit || service.status === "Returned" || service.returnOutcome === "Not repaired"} aria-label={`Update status for ${service.serviceNumber}`} title={service.status === "Returned" || service.returnOutcome === "Not repaired" ? "This vendor service has already been delivered and its status is locked." : undefined} onChange={(event) => { if (event.target.value === "__not_repaired__") onMarkNotRepaired(service); else onStatusChange(service, event.target.value as ServiceStatus); }}>{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => <option key={status} value={status}>{status === "Returned" ? "Delivered" : status}</option>)}<option value="__not_repaired__">Not repaired · Deliver device</option></select>}</td>
             <td><span className="muted-cell">{service.deliveryDate ? dateLabel(service.deliveryDate) : "—"}</span></td>
             <td>{service.deliveryCustomer || "—"}</td>
             <td><strong>{money(service.returnOutcome === "Not repaired" ? 0 : service.serviceCharge)}</strong></td>
@@ -3692,7 +3692,7 @@ function VendorServiceModal({ vendor, initialServiceNumber, onClose, onSave }: {
     <FormField label="Customer address"><textarea className="input textarea" maxLength={500} value={values.customerAddress} onChange={(event) => update("customerAddress", event.target.value)} placeholder="Street, area, city" /></FormField>
     <FormField label="Fault"><textarea className="input textarea" value={values.fault} onChange={(event) => update("fault", event.target.value)} placeholder="Describe the device fault or issue" /></FormField>
     <FormField label="Product"><input className="input" value={values.product} onChange={(event) => update("product", event.target.value)} /></FormField>
-    <FormField label="Status"><select className="input" value={values.status} onChange={(event) => update("status", event.target.value)}>{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => <option key={status}>{status}</option>)}</select></FormField>
+    <FormField label="Status"><select className="input" value={values.status} onChange={(event) => update("status", event.target.value)}>{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => <option key={status} value={status}>{status === "Returned" ? "Delivered" : status}</option>)}</select></FormField>
     <FormField label="Received Condition">
       <select
         className="input"
@@ -3747,7 +3747,7 @@ function VendorServiceNotRepairedConfirm({ service, onCancel, onConfirm }: {
       setSaving(false);
     }
   };
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (!saving && event.target === event.currentTarget) onCancel(); }}><div className="modal-box compact-modal" role="dialog" aria-modal="true" aria-labelledby="vendor-not-repaired-title"><div className="modal-header"><div><span className="eyebrow">{service.serviceNumber}</span><h2 id="vendor-not-repaired-title">Not repaired · Return device?</h2></div><button className="icon-btn" type="button" disabled={saving} onClick={onCancel} aria-label="Close"><X size={18} /></button></div><div className="modal-fields"><p>Are you sure you want to mark this vendor service as returned without repair?</p>{error && <span className="field-error">{error}</span>}</div><div className="modal-footer"><Button variant="ghost" disabled={saving} onClick={onCancel}>Cancel</Button><Button variant="danger" disabled={saving} onClick={confirm}>{saving ? "Saving…" : "Yes, return device"}</Button></div></div></div>;
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (!saving && event.target === event.currentTarget) onCancel(); }}><div className="modal-box compact-modal" role="dialog" aria-modal="true" aria-labelledby="vendor-not-repaired-title"><div className="modal-header"><div><span className="eyebrow">{service.serviceNumber}</span><h2 id="vendor-not-repaired-title">Not repaired · Deliver device?</h2></div><button className="icon-btn" type="button" disabled={saving} onClick={onCancel} aria-label="Close"><X size={18} /></button></div><div className="modal-fields"><p>Are you sure you want to mark this vendor service as delivered without repair?</p>{error && <span className="field-error">{error}</span>}</div><div className="modal-footer"><Button variant="ghost" disabled={saving} onClick={onCancel}>Cancel</Button><Button variant="danger" disabled={saving} onClick={confirm}>{saving ? "Saving…" : "Yes, deliver device"}</Button></div></div></div>;
 }
 
 function VendorServiceDetailModal({
@@ -3855,7 +3855,7 @@ function VendorServiceDetailModal({
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <span style={{ fontSize: 15, color: "#718096" }}>Status:</span>
-                  <StatusBadge status={service.returnOutcome === "Not repaired" ? "Refund" : service.status} />
+                  <StatusBadge status={service.returnOutcome === "Not repaired" ? "Refund" : (service.status === "Returned" ? "Delivered" as any : service.status)} />
                 </div>
                 <div style={{ fontSize: 15, color: "#718096" }}>
                   In date: <strong>{dateLabel(service.inDate)}</strong>
