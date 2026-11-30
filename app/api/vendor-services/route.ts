@@ -129,7 +129,7 @@ export async function PATCH(request: Request) {
     const { serviceId, ...rest } = parsed.data;
     const changes: Record<string, unknown> = {
       ...rest,
-      ...(isRefund ? { status: "Returned" as const, serviceCharge: 0 } : {}),
+      ...(isRefund ? { status: "Returned" as const, ...(parsed.data.serviceCharge === undefined ? { serviceCharge: 0 } : {}) } : {}),
     };
     await ref.update({ ...changes, updatedAt: new Date().toISOString() });
     return Response.json({ success: true });

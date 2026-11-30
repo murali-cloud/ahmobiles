@@ -1030,10 +1030,10 @@ export default function Workspace() {
     setModal(<VendorServiceNotRepairedConfirm
       service={service}
       onCancel={() => setModal(null)}
-      onConfirm={async () => {
-        await updateVendorServiceRecord(service, { status: "Returned", returnOutcome: "Not repaired", serviceCharge: 0 });
+      onConfirm={async (serviceCharge) => {
+        await updateVendorServiceRecord(service, { status: "Returned", returnOutcome: "Not repaired", serviceCharge });
         setModal(null);
-        notify("Vendor service marked as refunded. Service charge set to ₹0.");
+        notify(`Vendor service marked as not repaired. Service charge set to ${money(serviceCharge)}.`);
       }}
     />);
   };
@@ -1669,7 +1669,7 @@ function RevenueAnalytics({ data, period, onPeriodChange, canViewSales = true, c
     ? data.services.filter((service) => isInRevenuePeriod(service.inDate, period))
     : [];
   const periodVendorServices = canViewServices
-    ? data.vendorServices.filter((service) => service.returnOutcome !== "Not repaired" && isInRevenuePeriod(service.inDate, period))
+    ? data.vendorServices.filter((service) => isInRevenuePeriod(service.inDate, period))
     : [];
 
   const salesRevenue = periodSales.reduce((sum, sale) => sum + sale.finalAmount, 0);
@@ -1718,7 +1718,7 @@ function VendorAnalytics({ data, period, maxRows }: {
     return {
       vendor,
       count: records.length,
-      revenue: records.reduce((sum, service) => sum + (service.returnOutcome === "Not repaired" ? 0 : service.serviceCharge), 0),
+      revenue: records.reduce((sum, service) => sum + service.serviceCharge, 0),
     };
   }).sort((a, b) => b.revenue - a.revenue || b.count - a.count || a.vendor.name.localeCompare(b.vendor.name));
   const shown = maxRows ? analytics.slice(0, maxRows) : analytics;
@@ -1849,7 +1849,7 @@ function chartForPeriod(data: WorkspaceData, period: "Week" | "Month" | "Year") 
       return period === "Week" ? d.toDateString() === date.toDateString()
         : period === "Month" ? d.getMonth() === date.getMonth() && d.getFullYear() === date.getFullYear()
         : d.getFullYear() === date.getFullYear();
-    }).reduce((sum, item) => sum + (item.returnOutcome === "Not repaired" ? 0 : item.serviceCharge), 0);
+    }).reduce((sum, item) => sum + item.serviceCharge, 0);
     return { label: period === "Week" ? date.toLocaleDateString("en-IN", { weekday: "short" })
       : period === "Month" ? date.toLocaleDateString("en-IN", { month: "short" })
       : date.toLocaleDateString("en-IN", { month: "short" }), sales, services, vendorServices };
@@ -1895,7 +1895,7 @@ function chartForCustomRange(data: WorkspaceData, from: string, to: string) {
     const date = service.inDate.slice(0, 10);
     if (date < from || date > to) continue;
     const bucket = totals.get(keyForDate(new Date(`${date}T00:00:00`)));
-    if (bucket) bucket.vendorServices += service.returnOutcome === "Not repaired" ? 0 : service.serviceCharge;
+    if (bucket) bucket.vendorServices += service.serviceCharge;
   }
   return [...totals].map(([key, amounts]) => ({
     label: granularity === "day"
@@ -3450,8 +3450,8 @@ function ServiceVendorsPage({ vendors, vendorServices, search, onSearch, selecte
           && (!serviceTo || service.inDate.slice(0, 10) <= serviceTo);
       })
       .sort((a, b) => serviceSortBy === "date-asc" ? a.inDate.localeCompare(b.inDate)
-        : serviceSortBy === "charge-desc" ? (b.returnOutcome === "Not repaired" ? 0 : b.serviceCharge) - (a.returnOutcome === "Not repaired" ? 0 : a.serviceCharge)
-        : serviceSortBy === "charge-asc" ? (a.returnOutcome === "Not repaired" ? 0 : a.serviceCharge) - (b.returnOutcome === "Not repaired" ? 0 : b.serviceCharge)
+        : serviceSortBy === "charge-desc" ? b.serviceCharge - a.serviceCharge
+        : serviceSortBy === "charge-asc" ? a.serviceCharge - b.serviceCharge
         : b.inDate.localeCompare(a.inDate) || b.createdAt.localeCompare(a.createdAt));
     const exportVendorServicesPdf = () => {
       const rupeeSymbol = createRupeeSymbolImage();
@@ -3475,7 +3475,7 @@ function ServiceVendorsPage({ vendors, vendorServices, search, onSearch, selecte
         { title: "SERVICE CHARGE", width: 22 },
       ];
       const tableWidth = columns.reduce((total, column) => total + column.width, 0);
-      const totalCharge = filteredVendorServices.reduce((total, service) => total + (service.returnOutcome === "Not repaired" ? 0 : service.serviceCharge), 0);
+      const totalCharge = filteredVendorServices.reduce((total, service) => total + service.serviceCharge, 0);
       drawPdfReportTitle(pdf, `${selectedVendor.name} · Vendor Services`, margin, 7, tableWidth);
       const summaryBottom = drawPdfReportSummary(pdf, [
         `Mobile: ${selectedVendor.phone}  |  Period: ${serviceFrom || "All"} to ${serviceTo || "All"}  |  Generated: ${dateLabel(new Date().toISOString())}`,
@@ -3493,7 +3493,7 @@ function ServiceVendorsPage({ vendors, vendorServices, search, onSearch, selecte
           service.returnOutcome === "Not repaired" ? "Refund" : (service.status === "Returned" ? "Delivered" : service.status),
           service.deliveryDate ? dateLabel(service.deliveryDate) : "—",
           service.deliveryCustomer || "—",
-          pdfMoney(service.returnOutcome === "Not repaired" ? 0 : service.serviceCharge),
+          pdfMoney(service.serviceCharge),
         ];
         const lines = wrapPdfTableRow(pdf, columns, values);
         const rowHeight = pdfTableRowHeight(lines);
@@ -3535,7 +3535,7 @@ function ServiceVendorsPage({ vendors, vendorServices, search, onSearch, selecte
             <td>{service.returnOutcome === "Not repaired" ? <StatusBadge status="Refund" /> : <select className={`status-select status-${statusClass(service.status)}`} value={service.status} disabled={!canEdit || service.status === "Returned" || service.returnOutcome === "Not repaired"} aria-label={`Update status for ${service.serviceNumber}`} title={service.status === "Returned" || service.returnOutcome === "Not repaired" ? "This vendor service has already been delivered and its status is locked." : undefined} onChange={(event) => { if (event.target.value === "__not_repaired__") onMarkNotRepaired(service); else onStatusChange(service, event.target.value as ServiceStatus); }}>{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => <option key={status} value={status}>{status === "Returned" ? "Delivered" : status}</option>)}<option value="__not_repaired__">Not repaired · Deliver device</option></select>}</td>
             <td><span className="muted-cell">{service.deliveryDate ? dateLabel(service.deliveryDate) : "—"}</span></td>
             <td>{service.deliveryCustomer || "—"}</td>
-            <td><strong>{money(service.returnOutcome === "Not repaired" ? 0 : service.serviceCharge)}</strong></td>
+            <td><strong>{money(service.serviceCharge)}</strong></td>
             <td><WhatsAppAction phone={service.customerNumber} customerName={service.customerName} /><button className="row-action" aria-label="View vendor service details" title="View details" onClick={() => onEditService(service)}><ArrowRight size={15} /></button>{canEdit && <button className="row-action" aria-label="Edit vendor service" title="Edit details" onClick={() => onEditService(service)}><Pencil size={15} /></button>}{canEdit && <button className="row-action danger-action" aria-label="Delete vendor service" title="Delete service" onClick={() => onDeleteService(service)}><Trash2 size={15} /></button>}</td>
           </tr>)}</tbody></table></div>
           : <EmptyState icon={Wrench} title={servicesForVendor.length ? "No matching vendor services" : "No vendor services yet"} detail={servicesForVendor.length ? "Adjust your search or filters to see matching services." : "Add a service here to save it only under this vendor."} action={!servicesForVendor.length && canEdit ? <Button onClick={() => onCreateService(selectedVendor)}><Plus size={15} /> Add service</Button> : undefined} />}
@@ -3732,22 +3732,29 @@ function VendorServiceModal({ vendor, initialServiceNumber, onClose, onSave }: {
 function VendorServiceNotRepairedConfirm({ service, onCancel, onConfirm }: {
   service: VendorService;
   onCancel: () => void;
-  onConfirm: () => Promise<void>;
+  onConfirm: (serviceCharge: number) => Promise<void>;
 }) {
+  const [serviceCharge, setServiceCharge] = useState(String(service.serviceCharge ?? 0));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const confirm = async () => {
+  const confirm = async (event: FormEvent) => {
+    event.preventDefault();
+    const parsedCharge = Number(serviceCharge);
+    if (!Number.isFinite(parsedCharge) || parsedCharge < 0) {
+      setError("Enter a valid service charge (0 or more).");
+      return;
+    }
     setSaving(true);
     setError("");
     try {
-      await onConfirm();
+      await onConfirm(parsedCharge);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not return this device.");
+      setError(reason instanceof Error ? reason.message : "Could not deliver this device.");
     } finally {
       setSaving(false);
     }
   };
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (!saving && event.target === event.currentTarget) onCancel(); }}><div className="modal-box compact-modal" role="dialog" aria-modal="true" aria-labelledby="vendor-not-repaired-title"><div className="modal-header"><div><span className="eyebrow">{service.serviceNumber}</span><h2 id="vendor-not-repaired-title">Not repaired · Deliver device?</h2></div><button className="icon-btn" type="button" disabled={saving} onClick={onCancel} aria-label="Close"><X size={18} /></button></div><div className="modal-fields"><p>Are you sure you want to mark this vendor service as delivered without repair?</p>{error && <span className="field-error">{error}</span>}</div><div className="modal-footer"><Button variant="ghost" disabled={saving} onClick={onCancel}>Cancel</Button><Button variant="danger" disabled={saving} onClick={confirm}>{saving ? "Saving…" : "Yes, deliver device"}</Button></div></div></div>;
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (!saving && event.target === event.currentTarget) onCancel(); }}><form className="modal-box compact-modal" role="dialog" aria-modal="true" aria-labelledby="vendor-not-repaired-title" onSubmit={confirm}><div className="modal-header"><div><span className="eyebrow">{service.serviceNumber}</span><h2 id="vendor-not-repaired-title">Not repaired · Deliver device?</h2></div><button className="icon-btn" type="button" disabled={saving} onClick={onCancel} aria-label="Close"><X size={18} /></button></div><div className="modal-fields"><p>Are you sure you want to mark this vendor service as delivered without repair?</p><FormField label="Service charge (₹)"><input className="input" type="number" min="0" step="any" value={serviceCharge} onChange={(event) => setServiceCharge(event.target.value)} required /><span className="field-hint">Fetched from {service.customerName}&apos;s service record.</span></FormField>{error && <span className="field-error">{error}</span>}</div><div className="modal-footer"><Button variant="ghost" type="button" disabled={saving} onClick={onCancel}>Cancel</Button><Button variant="danger" type="submit" disabled={saving}>{saving ? "Saving…" : "Yes, deliver device"}</Button></div></form></div>;
 }
 
 function VendorServiceDetailModal({
@@ -3895,7 +3902,7 @@ function VendorServiceDetailModal({
                 </div>
                 <div className="detail-fields" style={{ padding: "12px 14px" }}>
                   <DetailField label="Service vendor" value={`${vendor.name} · ${vendor.phone}`} />
-                  <DetailField label="Service charge" value={money(service.returnOutcome === "Not repaired" ? 0 : service.serviceCharge)} />
+                  <DetailField label="Service charge" value={money(service.serviceCharge)} />
                 </div>
               </div>
             </div>
@@ -4033,10 +4040,11 @@ function VendorServiceDeliveryModal({ service, vendor, onClose, onSave }: {
   service: VendorService;
   vendor: ServiceVendor;
   onClose: () => void;
-  onSave: (delivery: Pick<VendorService, "deliveryDate" | "deliveryCustomer">) => Promise<void>;
+  onSave: (delivery: Pick<VendorService, "deliveryDate" | "deliveryCustomer" | "serviceCharge">) => Promise<void>;
 }) {
   const [deliveryDate, setDeliveryDate] = useState(service.deliveryDate?.slice(0, 10) || dateInputValue());
   const [deliveryCustomer, setDeliveryCustomer] = useState(service.deliveryCustomer ?? "");
+  const [serviceCharge, setServiceCharge] = useState(String(service.serviceCharge ?? 0));
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const submit = async (event: FormEvent) => {
@@ -4045,12 +4053,18 @@ function VendorServiceDeliveryModal({ service, vendor, onClose, onSave }: {
       setError("Choose a delivery date.");
       return;
     }
+    const parsedCharge = Number(serviceCharge);
+    if (!Number.isFinite(parsedCharge) || parsedCharge < 0) {
+      setError("Enter a valid service charge (0 or more).");
+      return;
+    }
     setSaving(true);
     setError("");
     try {
       await onSave({
         deliveryDate: businessDateTime(deliveryDate),
         deliveryCustomer: deliveryCustomer.trim(),
+        serviceCharge: parsedCharge,
       });
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not save delivery details.");
@@ -4058,7 +4072,7 @@ function VendorServiceDeliveryModal({ service, vendor, onClose, onSave }: {
       setSaving(false);
     }
   };
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><form className="modal-box compact-modal" onSubmit={submit}><div className="modal-header"><div><span className="eyebrow">{vendor.name.toUpperCase()} · {service.serviceNumber}</span><h2>Delivery details</h2></div><button className="icon-btn" type="button" onClick={onClose} aria-label="Close"><X size={18} /></button></div><div className="modal-fields"><FormField label="Delivery date"><input className="input" type="date" value={deliveryDate} onChange={(event) => setDeliveryDate(event.target.value)} required /><span className="field-hint">Defaults to today.</span></FormField><FormField label="Out customer"><input className="input" value={deliveryCustomer} onChange={(event) => setDeliveryCustomer(event.target.value)} placeholder="Name of the person receiving the device" /></FormField>{error && <span className="field-error">{error}</span>}</div><div className="modal-footer"><Button variant="ghost" onClick={onClose}>Cancel</Button><Button type="submit" disabled={saving}>{saving ? "Saving…" : <><Check size={15} /> Save delivery details</>}</Button></div></form></div>;
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><form className="modal-box compact-modal" onSubmit={submit}><div className="modal-header"><div><span className="eyebrow">{vendor.name.toUpperCase()} · {service.serviceNumber}</span><h2>Delivery details</h2></div><button className="icon-btn" type="button" onClick={onClose} aria-label="Close"><X size={18} /></button></div><div className="modal-fields"><FormField label="Delivery date"><input className="input" type="date" value={deliveryDate} onChange={(event) => setDeliveryDate(event.target.value)} required /><span className="field-hint">Defaults to today.</span></FormField><FormField label="Out customer"><input className="input" value={deliveryCustomer} onChange={(event) => setDeliveryCustomer(event.target.value)} placeholder="Name of the person receiving the device" /></FormField><FormField label="Service charge (₹)"><input className="input" type="number" min="0" step="any" value={serviceCharge} onChange={(event) => setServiceCharge(event.target.value)} required /><span className="field-hint">Fetched from {service.customerName}&apos;s service record.</span></FormField>{error && <span className="field-error">{error}</span>}</div><div className="modal-footer"><Button variant="ghost" onClick={onClose}>Cancel</Button><Button type="submit" disabled={saving}>{saving ? "Saving…" : <><Check size={15} /> Save delivery details</>}</Button></div></form></div>;
 }
 
 function ConfirmDeleteModal({
