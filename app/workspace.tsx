@@ -29,7 +29,7 @@ import { normalizePhoneNumber } from "./lib/phone";
 import {
   DEFAULT_SETTINGS, EMPLOYEE_MODULES, NO_EMPLOYEE_PERMISSIONS, type Customer, type EmployeeAccount,
   type EmployeeModule, type EmployeePermissions, type ModuleAccess, type Payment, type PaymentStatus,
-  type ProductCategory, type ProductLine, type Sale, type ServiceJob, type ServiceStatus, type ServiceVendor, type VendorService, type ShopSettings, type WorkspaceData, type WorkspaceIdentity,
+  type ProductCategory, type ProductLine, type Sale, type ServiceJob, type ServiceStatus, type ServiceVendor, type VendorService, type VendorServiceChanges, type ShopSettings, type WorkspaceData, type WorkspaceIdentity,
 } from "./lib/types";
 import { customerSchema, loginSchema, saleSchema, serviceFormSchema, serviceSchema, serviceVendorSchema, vendorServiceFormSchema } from "./lib/validation";
 
@@ -731,7 +731,7 @@ export default function Workspace() {
     } else await persist(updateLocalRecord(data, "sales", sale.id, sale));
   }, [data, persist, user]);
 
-  const updateService = useCallback(async (service: ServiceJob) => {
+  const updateService = useCallback(async (service: ServiceJob, options: { reopen?: true } = {}) => {
     if (firebaseConfigured && user) {
       const current = data.services.find((item) => item.id === service.id);
       if (!current) throw new Error("The service job could not be found.");
@@ -746,6 +746,9 @@ export default function Workspace() {
           deliveryRemarks: service.deliveryRemarks,
           returnOutcome: service.returnOutcome,
           refundAmount: service.refundAmount,
+          serviceAmount: service.serviceAmount,
+          tax: service.tax,
+          reopen: options.reopen,
         });
         setData((latest) => ({
           ...latest,
@@ -754,6 +757,7 @@ export default function Workspace() {
               ...item,
               ...service,
               serviceAmount: service.returnOutcome === "Not repaired" ? 0 : service.serviceAmount,
+              tax: service.returnOutcome === "Not repaired" ? 0 : service.tax,
               finalAmount: service.returnOutcome === "Not repaired" ? 0 : service.finalAmount,
               payments: service.returnOutcome === "Not repaired" ? [] : service.payments,
             }
@@ -864,16 +868,33 @@ export default function Workspace() {
 
   const updateVendorServiceRecord = useCallback(async (
     service: VendorService,
-    changes: Partial<VendorService>,
+    changes: VendorServiceChanges,
   ) => {
+    const deliveryHistory = changes.status === "Returned" && changes.deliveryDate
+      ? [...(service.deliveryHistory ?? []), {
+        date: changes.deliveryDate,
+        customer: changes.deliveryCustomer ?? "",
+      }]
+      : changes.deliveryHistory;
+    const effectiveChanges: VendorServiceChanges = {
+      ...changes,
+      ...(deliveryHistory ? { deliveryHistory } : {}),
+    };
+    const { returnOutcome, deliveryDate, deliveryCustomer, ...otherChanges } = effectiveChanges;
+    const localChanges: Partial<VendorService> = {
+      ...otherChanges,
+      ...(returnOutcome === null ? { returnOutcome: undefined } : returnOutcome === undefined ? {} : { returnOutcome }),
+      ...(deliveryDate === null ? { deliveryDate: undefined } : deliveryDate === undefined ? {} : { deliveryDate }),
+      ...(deliveryCustomer === null ? { deliveryCustomer: undefined } : deliveryCustomer === undefined ? {} : { deliveryCustomer }),
+    };
     if (firebaseConfigured && user) {
-      await updateVendorServiceCloud(service.id, changes);
+      await updateVendorServiceCloud(service.id, effectiveChanges);
       setData((current) => ({
         ...current,
-        vendorServices: current.vendorServices.map((item) => item.id === service.id ? { ...item, ...changes } : item),
+        vendorServices: current.vendorServices.map((item) => item.id === service.id ? { ...item, ...localChanges } : item),
       }));
     } else {
-      await persist(updateLocalVendorService(data, { ...service, ...changes }));
+      await persist(updateLocalVendorService(data, { ...service, ...localChanges }));
     }
   }, [data, persist, user]);
 
@@ -1027,13 +1048,24 @@ export default function Workspace() {
   };
 
   const confirmVendorServiceNotRepaired = (service: VendorService) => {
-    setModal(<VendorServiceNotRepairedConfirm
+    const vendor = data.vendors.find((item) => item.id === service.vendorId);
+    if (!vendor) {
+      notify("Service vendor could not be found.", "error");
+      return;
+    }
+
+    setModal(<VendorServiceDeliveryModal
       service={service}
-      onCancel={() => setModal(null)}
-      onConfirm={async (serviceCharge) => {
-        await updateVendorServiceRecord(service, { status: "Returned", returnOutcome: "Not repaired", serviceCharge });
+      vendor={vendor}
+      onClose={() => setModal(null)}
+      onSave={async (delivery) => {
+        await updateVendorServiceRecord(service, {
+          ...delivery,
+          status: "Returned",
+          returnOutcome: "Not repaired",
+        });
         setModal(null);
-        notify(`Vendor service marked as not repaired. Service charge set to ${money(serviceCharge)}.`);
+        notify(`Vendor service marked as not repaired and delivered. Service charge set to ${money(delivery.serviceCharge)}.`);
       }}
     />);
   };
@@ -1043,12 +1075,29 @@ export default function Workspace() {
     const current =
       data.vendorServices.find((item) => item.id === service.id) ?? service;
 
-    // Prevent changing a service that has already been returned or refunded.
     if (current.status === "Returned" || current.returnOutcome === "Not repaired") {
-      notify(
-        "This vendor service has already been returned or refunded. Its status can no longer be changed.",
-        "error"
-      );
+      if (status === "Returned") return;
+      const completedAs = current.returnOutcome === "Not repaired" ? "delivered without repair" : "delivered";
+      const reopeningNotRepaired = current.returnOutcome === "Not repaired";
+      const confirmation = reopeningNotRepaired
+        ? `This vendor service was ${completedAs}. Reopen it as ${serviceStatusLabel(status)}? Its service charge will be reset to ₹0. Delivery history will be kept; this does not reverse any external refund.`
+        : `This vendor service was ${completedAs}. Reopen it as ${serviceStatusLabel(status)}? Delivery history will be kept.`;
+      if (!window.confirm(confirmation)) return;
+      const deliveryHistory = current.deliveryHistory?.length
+        ? current.deliveryHistory
+        : current.deliveryDate
+          ? [{ date: current.deliveryDate, customer: current.deliveryCustomer ?? "" }]
+          : [];
+      void updateVendorServiceRecord(current, {
+        status,
+        returnOutcome: null,
+        deliveryDate: null,
+        deliveryCustomer: null,
+        deliveryHistory,
+        ...(reopeningNotRepaired ? { serviceCharge: 0, tax: 0 } : {}),
+      })
+        .then(() => notify(`Vendor service reopened as ${serviceStatusLabel(status)}. Previous delivery history was retained.`))
+        .catch(notifyFromError);
       return;
     }
 
@@ -1100,26 +1149,25 @@ export default function Workspace() {
   const showServiceDeliveryModal = (current: ServiceJob) => {
     setModal(<DeliveryModal
       service={current}
+      taxRate={data.settings.enableTax ? Math.max(0, data.settings.taxRate ?? 18) : 0}
       onCancel={() => setModal(null)}
       onSave={async (delivery) => {
-        try {
-          await updateService({
-            ...current,
-            ...delivery,
-            status: "Returned",
-            deliveryHistory: [...(current.deliveryHistory ?? []), {
-              date: delivery.deliveryOutDate ?? new Date().toISOString(),
-              person: delivery.deliveryOutPerson ?? "",
-              staff: user?.username ?? "Staff",
-              staffId: user?.uid ?? "",
-              remarks: delivery.deliveryRemarks ?? "",
-            }],
-            deliveryOutStaff: user?.username ?? "Staff",
-            deliveryOutStaffId: user?.uid ?? "",
-          });
-          setModal(null);
-          notify("Device marked as returned.");
-        } catch (reason) { notifyFromError(reason); }
+        await updateService({
+          ...current,
+          ...delivery,
+          status: "Returned",
+          deliveryHistory: [...(current.deliveryHistory ?? []), {
+            date: delivery.deliveryOutDate ?? new Date().toISOString(),
+            person: delivery.deliveryOutPerson ?? "",
+            staff: user?.username ?? "Staff",
+            staffId: user?.uid ?? "",
+            remarks: delivery.deliveryRemarks ?? "",
+          }],
+          deliveryOutStaff: user?.username ?? "Staff",
+          deliveryOutStaffId: user?.uid ?? "",
+        });
+        setModal(null);
+        notify("Device marked as delivered.");
       }}
     />);
   };
@@ -1132,32 +1180,31 @@ export default function Workspace() {
       refundable={refundable}
       onCancel={() => setModal(null)}
       onSave={async ({ deliveryOutDate, deliveryOutPerson, deliveryRemarks, refundAmount }) => {
-        try {
-          const refund = refundAmount > 0 ? {
-            id: newId(), amount: refundAmount, date: new Date().toISOString(),
-            notes: "Advance refunded — product not repaired",
-          } : undefined;
-          await updateService({
-            ...current,
-            status: "Returned",
-            returnOutcome: "Not repaired",
-            payments: [],
-            serviceAmount: 0,
-            finalAmount: 0,
-            refundAmount,
-            refunds: refund ? [...(current.refunds ?? []), refund] : (current.refunds ?? []),
-            deliveryOutDate, deliveryOutPerson, deliveryRemarks,
-            deliveryOutStaff: user?.username ?? "Staff",
-            deliveryOutStaffId: user?.uid ?? "",
-            deliveryHistory: [...(current.deliveryHistory ?? []), {
-              date: deliveryOutDate, person: deliveryOutPerson,
-              staff: user?.username ?? "Staff", staffId: user?.uid ?? "",
-              remarks: deliveryRemarks ?? "Product not repaired; advance refunded: " + money(refundAmount),
-            }],
-          });
-          setModal(null);
-          notify(`Device returned without repair. Refund recorded: ${money(refundAmount)}.`);
-        } catch (reason) { notifyFromError(reason); }
+        const refund = refundAmount > 0 ? {
+          id: newId(), amount: refundAmount, date: new Date().toISOString(),
+          notes: "Advance refunded — product not repaired",
+        } : undefined;
+        await updateService({
+          ...current,
+          status: "Returned",
+          returnOutcome: "Not repaired",
+          payments: [],
+          serviceAmount: 0,
+          tax: 0,
+          finalAmount: 0,
+          refundAmount,
+          refunds: refund ? [...(current.refunds ?? []), refund] : (current.refunds ?? []),
+          deliveryOutDate, deliveryOutPerson, deliveryRemarks,
+          deliveryOutStaff: user?.username ?? "Staff",
+          deliveryOutStaffId: user?.uid ?? "",
+          deliveryHistory: [...(current.deliveryHistory ?? []), {
+            date: deliveryOutDate, person: deliveryOutPerson,
+            staff: user?.username ?? "Staff", staffId: user?.uid ?? "",
+            remarks: deliveryRemarks ?? "Product not repaired; advance refunded: " + money(refundAmount),
+          }],
+        });
+        setModal(null);
+        notify(`Device delivered without repair. Refund recorded: ${money(refundAmount)}.`);
       }}
     />);
   };
@@ -1165,14 +1212,38 @@ export default function Workspace() {
   const setServiceStatus = (service: ServiceJob, status: ServiceStatus) => {
     const current = data.services.find((item) => item.id === service.id) ?? service;
     if (current.status === "Returned") {
-      notify("This service job has already been returned and its status cannot be changed.");
+      if (status === "Returned") return;
+      const completedAs = current.returnOutcome === "Not repaired" ? "delivered without repair" : "delivered";
+      const reopeningNotRepaired = current.returnOutcome === "Not repaired";
+      const confirmation = reopeningNotRepaired
+        ? `This service was ${completedAs}. Reopen it as ${serviceStatusLabel(status)}? Its refund records will be cleared; the service charge and payments will remain at ₹0. Delivery history will be kept.`
+        : `This service was ${completedAs}. Reopen it as ${serviceStatusLabel(status)}? Delivery history will be kept.`;
+      if (!window.confirm(confirmation)) return;
+      void updateService({
+        ...current,
+        status,
+        returnOutcome: undefined,
+        ...(reopeningNotRepaired ? {
+          serviceAmount: 0,
+          tax: 0,
+          finalAmount: 0,
+          payments: [],
+          refunds: [],
+          refundAmount: undefined,
+        } : {}),
+        deliveryOutDate: undefined,
+        deliveryOutPerson: undefined,
+        deliveryOutStaff: undefined,
+        deliveryOutStaffId: undefined,
+        deliveryRemarks: undefined,
+        readyAt: status === "Ready" ? new Date().toISOString() : undefined,
+      }, { reopen: true })
+        .then(() => notify(`Service reopened as ${serviceStatusLabel(status)}. Delivery history was retained.`))
+        .catch(notifyFromError);
       return;
     }
     if (status === "Returned") {
-      const due = Math.max(
-        0,
-        current.serviceAmount - current.discount - servicePaid(current)
-      );
+      const due = serviceDue(current);
 
       if (due > 0) {
         setModal(
@@ -1181,7 +1252,7 @@ export default function Workspace() {
               <div className="payment-required-icon"><CreditCard size={27} /></div>
               <span className="eyebrow">PAYMENT REQUIRED</span>
               <h2 id="payment-required-title">Balance payment pending</h2>
-              <p className="payment-required-copy">This device cannot be marked as returned until the outstanding balance is collected.</p>
+              <p className="payment-required-copy">This device cannot be marked as delivered until the outstanding balance is collected.</p>
               <div className="payment-required-summary">
                 <div><span>Service bill</span><strong>{current.serviceNumber}</strong></div>
                 <div><span>Customer</span><strong>{current.customerName}</strong></div>
@@ -1467,6 +1538,7 @@ export default function Workspace() {
         onCreate={() => navigate("/services/create")} onView={(id) => navigate(`/services/${id}`)}
         onEdit={openEditService} onDelete={confirmDeleteService}
         onPayment={(id) => openPayment("service", id)} onUpdate={(service) => setServiceStatus(service, service.status)}
+        onNotRepaired={showNotRepairedModal}
         onVendorChange={assignServiceVendor} canEdit={canEditModule("services")} vendors={data.vendors} settings={data.settings} />
     : route === "vendors"
     ? <ServiceVendorsPage
@@ -1795,7 +1867,7 @@ function Dashboard({ data, period, setPeriod, revenuePeriod, setRevenuePeriod, c
         {canViewServices && <section className="panel service-overview">
           <div className="panel-heading"><div><h2>Service desk</h2><p>Repair jobs at a glance</p></div>{canOpenServices && <button className="text-link" onClick={onSeeServices}>View all <ArrowRight size={14} /></button>}</div>
           <div className="service-summary">
-            {(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => <div className="service-count" key={status}><span className={`status-dot ${statusClass(status)}`} /> <span>{status}</span><strong>{data.services.filter((job) => job.status === status).length}</strong></div>)}
+            {(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => <div className="service-count" key={status}><span className={`status-dot ${statusClass(status)}`} /> <span>{serviceStatusLabel(status)}</span><strong>{data.services.filter((job) => job.status === status).length}</strong></div>)}
             <div className="service-count"><span className="status-dot status-returned" /> <span>Refund</span><strong>{refundCount}</strong></div>
           </div>
           <div className="panel-divider" />
@@ -1811,7 +1883,7 @@ function Dashboard({ data, period, setPeriod, revenuePeriod, setRevenuePeriod, c
           {readyJobs.length === 0 ? <EmptyState icon={CheckCircle2} title="All caught up" detail="Jobs marked ready will appear here." /> :
             <div className="pickup-list">{readyJobs.slice(0, 4).map((job) => <div className="pickup-item" key={job.id}><span className="device-avatar"><Smartphone size={17} /></span><span className="pickup-info"><strong>{job.customerName}</strong><span>{deviceLabel(job)} · {job.serviceNumber}</span></span><span className="pickup-balance">{money(Math.max(0, job.serviceAmount - job.discount - servicePaid(job)))}</span></div>)}</div>}
         </section>}
-        {canViewServices && <section className="panel recent-panel"><div className="panel-heading"><div><h2>Recent service bills</h2><p>Repairs that recently came in</p></div>{canOpenServices && <button className="text-link" onClick={onSeeServices}>See all <ArrowRight size={14} /></button>}</div>{data.services.length ? <div className="pickup-list">{data.services.slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 4).map((job) => <div className="pickup-item" key={job.id}><span className="device-avatar"><Wrench size={16} /></span><span className="pickup-info"><strong>{job.serviceNumber} · {job.customerName}</strong><span>{deviceLabel(job)} · {dateLabel(job.inDate)}{serviceRefundTotal(job) > 0 ? ` · Refunded ${money(serviceRefundTotal(job))}` : ""}</span></span>{job.returnOutcome === "Not repaired" ? <span className="status-badge status-returned">Refunded</span> : <StatusBadge status={job.status} />}</div>)}</div> : <EmptyState icon={Wrench} title="No service jobs yet" detail="New repair intakes will appear here." action={canCreateService ? <Button variant="secondary" onClick={onCreateService}><Plus size={14} /> Create service job</Button> : undefined} />}</section>}
+        {canViewServices && <section className="panel recent-panel"><div className="panel-heading"><div><h2>Recent service bills</h2><p>Repairs that recently came in</p></div>{canOpenServices && <button className="text-link" onClick={onSeeServices}>See all <ArrowRight size={14} /></button>}</div>{data.services.length ? <div className="pickup-list">{data.services.slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 4).map((job) => <div className="pickup-item" key={job.id}><span className="device-avatar"><Wrench size={16} /></span><span className="pickup-info"><strong>{job.serviceNumber} · {job.customerName}</strong><span>{deviceLabel(job)} · {dateLabel(job.inDate)}{serviceRefundTotal(job) > 0 ? ` · Refunded ${money(serviceRefundTotal(job))}` : ""}</span></span>        {job.returnOutcome === "Not repaired" ? <span className="status-badge status-returned">Refunded</span> : <StatusBadge status={serviceStatusLabel(job.status)} />}</div>)}</div> : <EmptyState icon={Wrench} title="No service jobs yet" detail="New repair intakes will appear here." action={canCreateService ? <Button variant="secondary" onClick={onCreateService}><Plus size={14} /> Create service job</Button> : undefined} />}</section>}
         {canViewServices && <VendorAnalytics data={data} period={revenuePeriod} maxRows={5} />}
         {canViewCustomers && <section className="panel recent-panel"><div className="panel-heading"><div><h2>Recently added customers</h2><p>Your newest customer records</p></div>{canOpenCustomers && <button className="text-link" onClick={onCustomer}>View directory <ArrowRight size={14} /></button>}</div>{data.customers.length ? <div className="pickup-list">{data.customers.slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 4).map((customer) => <div className="pickup-item" key={customer.id}><span className="mini-avatar">{customer.name[0]?.toUpperCase() ?? "?"}</span><span className="pickup-info"><strong>{customer.name}</strong><span>{customer.phone} · Added {dateLabel(customer.createdAt)}</span></span><Users size={15} className="customer-row-icon" /></div>)}</div> : <EmptyState icon={Users} title="Your directory is ready" detail="Customers added to a bill will show up here." action={canOpenCustomers ? <Button variant="secondary" onClick={onCustomer}><Users size={14} /> View customers</Button> : undefined} />}</section>}
       </div>
@@ -2382,10 +2454,10 @@ function ServiceForm({ customers, services, vendors, settings, busy, onSubmit, o
   </>;
 }
 
-function ServicesPage({ services, vendors, search, onSearch, onCreate, onView, onEdit, onDelete, onPayment, onUpdate, onVendorChange, canEdit, settings }: {
+function ServicesPage({ services, vendors, search, onSearch, onCreate, onView, onEdit, onDelete, onPayment, onUpdate, onNotRepaired, onVendorChange, canEdit, settings }: {
   services: ServiceJob[]; search: string; onSearch: (value: string) => void; onCreate: () => void;
   vendors: ServiceVendor[];
-  onView: (id: string) => void; onEdit?: (service: ServiceJob) => void; onDelete?: (service: ServiceJob) => void; onPayment: (id: string) => void; onUpdate: (service: ServiceJob) => void; canEdit: boolean;
+  onView: (id: string) => void; onEdit?: (service: ServiceJob) => void; onDelete?: (service: ServiceJob) => void; onPayment: (id: string) => void; onUpdate: (service: ServiceJob) => void; onNotRepaired: (service: ServiceJob) => void; canEdit: boolean;
   onVendorChange: (service: ServiceJob, vendorId?: string) => void;
   settings?: ShopSettings;
 }) {
@@ -2456,7 +2528,7 @@ function ServicesPage({ services, vendors, search, onSearch, onCreate, onView, o
         deviceLabel(service),
         service.contactNumber,
         vendorNames.get(service.vendorId ?? "") || "—",
-        service.status,
+        serviceStatusLabel(service.status),
         service.deliveryOutDate ? dateLabel(service.deliveryOutDate) : "—",
         service.deliveryOutPerson || "—",
         pdfMoney(service.returnOutcome === "Not repaired" ? 0 : service.serviceAmount),
@@ -2479,15 +2551,15 @@ function ServicesPage({ services, vendors, search, onSearch, onCreate, onView, o
   };
   return <>
     <PageHeader eyebrow="REPAIR & CARE" title="Service desk" description="Track every repair from intake to handover."><Button variant="secondary" onClick={exportServicesPdf}><Download size={15} /> Export PDF</Button><Button variant="secondary" onClick={() => clientNavigate("/services/ready")}><CheckCircle2 size={15} /> Ready for pickup</Button>{canEdit && <Button onClick={onCreate}><Plus size={16} /> New service job</Button>}</PageHeader>
-    <div className="service-kpis">{(["Received", "In progress", "Ready", "Returned", "Refund"] as const).map((status) => <div className="service-kpi" key={status}><span className={`status-dot ${statusClass(status)}`} /><span>{status}</span><strong>{status === "Refund" ? services.filter((item) => item.returnOutcome === "Not repaired").length : services.filter((item) => item.status === status && item.returnOutcome !== "Not repaired").length}</strong></div>)}</div>
-    <div className="panel table-panel"><div className="table-toolbar"><label className="table-search"><Search size={16} /><input value={search} onChange={(event) => { onSearch(event.target.value); setPage(1); }} placeholder="Search bill, customer, model or IMEI…" /></label><div className="table-filters"><label className="select-wrap"><Filter size={15} /><select value={statusFilter} onChange={(event) => { setStatusFilter(event.target.value); setPage(1); }}><option>All statuses</option>{(["Received", "In progress", "Ready", "Returned", "Refund"] as const).map((status) => <option key={status}>{status}</option>)}</select><ChevronDown size={14} /></label><label className="select-wrap"><select value={paymentFilter} onChange={(event) => { setPaymentFilter(event.target.value); setPage(1); }}><option>All payments</option><option>Paid</option><option>Partially paid</option><option>Unpaid</option><option>Refund</option></select><ChevronDown size={14} /></label><div className="date-range compact-date-range"><label>From<input aria-label="Services from date" className="input date-filter" type="date" value={from} onChange={(event) => { setFrom(event.target.value); setPage(1); }} /></label><label>To<input aria-label="Services to date" className="input date-filter" type="date" value={to} onChange={(event) => { setTo(event.target.value); setPage(1); }} /></label></div><label className="select-wrap"><span>Sort</span><select value={sortBy} onChange={(event) => setSortBy(event.target.value)}><option value="date-desc">Newest</option><option value="date-asc">Oldest</option><option value="amount-desc">Highest total</option><option value="amount-asc">Lowest total</option></select><ChevronDown size={14} /></label></div></div>
-      {filtered.length ? <ServiceJobsTable services={filtered.slice((page - 1) * pageSize, page * pageSize)} vendors={vendors} onView={onView} onEdit={canEdit ? onEdit : undefined} onDelete={canEdit ? onDelete : undefined} onPayment={onPayment} onUpdate={onUpdate} onVendorChange={onVendorChange} canEdit={canEdit} settings={settings} /> : <EmptyState icon={Wrench} title={services.length ? "No matching service jobs" : "Ready for your first repair?"} detail={services.length ? "Try another search or status." : "Create a service job to track a device from intake to pickup."} action={!services.length && canEdit ? <Button onClick={onCreate}><Plus size={15} /> New service job</Button> : undefined} />}
+    <div className="service-kpis">{(["Received", "In progress", "Ready", "Returned", "Refund"] as const).map((status) => <div className="service-kpi" key={status}><span className={`status-dot ${statusClass(status)}`} /><span>{status === "Returned" ? "Delivered" : status}</span><strong>{status === "Refund" ? services.filter((item) => item.returnOutcome === "Not repaired").length : services.filter((item) => item.status === status && item.returnOutcome !== "Not repaired").length}</strong></div>)}</div>
+    <div className="panel table-panel"><div className="table-toolbar"><label className="table-search"><Search size={16} /><input value={search} onChange={(event) => { onSearch(event.target.value); setPage(1); }} placeholder="Search bill, customer, model or IMEI…" /></label><div className="table-filters"><label className="select-wrap"><Filter size={15} /><select value={statusFilter} onChange={(event) => { setStatusFilter(event.target.value); setPage(1); }}><option>All statuses</option>{(["Received", "In progress", "Ready", "Returned", "Refund"] as const).map((status) => <option key={status} value={status}>{status === "Returned" ? "Delivered" : status}</option>)}</select><ChevronDown size={14} /></label><label className="select-wrap"><select value={paymentFilter} onChange={(event) => { setPaymentFilter(event.target.value); setPage(1); }}><option>All payments</option><option>Paid</option><option>Partially paid</option><option>Unpaid</option><option>Refund</option></select><ChevronDown size={14} /></label><div className="date-range compact-date-range"><label>From<input aria-label="Services from date" className="input date-filter" type="date" value={from} onChange={(event) => { setFrom(event.target.value); setPage(1); }} /></label><label>To<input aria-label="Services to date" className="input date-filter" type="date" value={to} onChange={(event) => { setTo(event.target.value); setPage(1); }} /></label></div><label className="select-wrap"><span>Sort</span><select value={sortBy} onChange={(event) => setSortBy(event.target.value)}><option value="date-desc">Newest</option><option value="date-asc">Oldest</option><option value="amount-desc">Highest total</option><option value="amount-asc">Lowest total</option></select><ChevronDown size={14} /></label></div></div>
+      {filtered.length ? <ServiceJobsTable services={filtered.slice((page - 1) * pageSize, page * pageSize)} vendors={vendors} onView={onView} onEdit={canEdit ? onEdit : undefined} onDelete={canEdit ? onDelete : undefined} onPayment={onPayment} onUpdate={onUpdate} onNotRepaired={onNotRepaired} onVendorChange={onVendorChange} canEdit={canEdit} settings={settings} /> : <EmptyState icon={Wrench} title={services.length ? "No matching service jobs" : "Ready for your first repair?"} detail={services.length ? "Try another search or status." : "Create a service job to track a device from intake to pickup."} action={!services.length && canEdit ? <Button onClick={onCreate}><Plus size={15} /> New service job</Button> : undefined} />}
       {filtered.length > 0 && <Pagination page={page} pages={pages} total={filtered.length} pageSize={pageSize} onPage={setPage} />}
     </div>
   </>;
 }
 
-function ServiceJobsTable({ services, vendors, onView, onEdit, onDelete, onPayment, onUpdate, onVendorChange, canEdit, settings }: {
+function ServiceJobsTable({ services, vendors, onView, onEdit, onDelete, onPayment, onUpdate, onNotRepaired, onVendorChange, canEdit, settings }: {
   services: ServiceJob[];
   vendors: ServiceVendor[];
   onView: (id: string) => void;
@@ -2495,6 +2567,7 @@ function ServiceJobsTable({ services, vendors, onView, onEdit, onDelete, onPayme
   onDelete?: (service: ServiceJob) => void;
   onPayment: (id: string) => void;
   onUpdate: (service: ServiceJob) => void;
+  onNotRepaired: (service: ServiceJob) => void;
   onVendorChange: (service: ServiceJob, vendorId?: string) => void;
   canEdit: boolean;
   settings?: ShopSettings;
@@ -2502,7 +2575,7 @@ function ServiceJobsTable({ services, vendors, onView, onEdit, onDelete, onPayme
   const sortedVendors = vendors.slice().sort((a, b) => a.name.localeCompare(b.name));
   return <div className="table-scroll"><table className="data-table"><thead><tr><th>SERVICE BILL NO.</th><th>IN DATE</th><th>IN CUSTOMER NAME</th><th>MOBILE WITH MODEL</th><th>CUSTOMER NUMBER</th><th>STATUS</th><th>DELIVERY DATE</th><th>DELIVERY CUSTOMER</th><th>SERVICE CHARGE</th><th /></tr></thead><tbody>{services.map((job) => {
     const due = Math.max(0, job.serviceAmount - job.discount - servicePaid(job));
-    return <tr key={job.id}><td><button className="table-primary-link" onClick={() => onView(job.id)}>{job.serviceNumber}</button></td><td><span className="muted-cell">{dateLabel(job.inDate)}</span></td><td><strong>{job.customerName}</strong></td><td><strong>{deviceLabel(job)}</strong></td><td>{job.contactNumber}</td><td>{job.returnOutcome === "Not repaired" ? <StatusBadge status="Refund" /> : <select className={`status-select status-${statusClass(job.status)}`} value={job.status} disabled={!canEdit || job.status === "Returned"} aria-label={`Update status for ${job.serviceNumber}`} onChange={(event) => onUpdate({ ...job, status: event.target.value as ServiceStatus, readyAt: event.target.value === "Ready" ? new Date().toISOString() : job.readyAt })}>{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => <option key={status}>{status}</option>)}</select>}</td><td><span className="muted-cell">{job.deliveryOutDate ? dateLabel(job.deliveryOutDate) : "—"}</span></td><td>{job.deliveryOutPerson || "—"}</td><td><strong>{money(job.returnOutcome === "Not repaired" ? 0 : job.serviceAmount)}</strong></td><td><WhatsAppAction phone={job.contactNumber} customerName={job.customerName} /><button className="row-action" aria-label="View service details" title="View details" onClick={() => onView(job.id)}><ArrowRight size={15} /></button>{onEdit && <button className="row-action" aria-label="Edit service" title="Edit service" onClick={() => onEdit(job)}><Pencil size={15} /></button>}{onDelete && <button className="row-action danger-action" aria-label="Delete service" title="Delete service" onClick={() => onDelete(job)}><Trash2 size={15} /></button>}{canEdit && due > 0 && <button className="row-action" aria-label="Record service payment" title="Record payment" onClick={() => onPayment(job.id)}><Plus size={15} /></button>}{settings && <button className="row-action" aria-label="Thermal invoice" title="Thermal invoice" onClick={() => printServiceInvoice(job, settings, true)}><Printer size={15} /></button>}</td></tr>;
+    return <tr key={job.id}><td><button className="table-primary-link" onClick={() => onView(job.id)}>{job.serviceNumber}</button></td><td><span className="muted-cell">{dateLabel(job.inDate)}</span></td><td><strong>{job.customerName}</strong></td><td><strong>{deviceLabel(job)}</strong></td><td>{job.contactNumber}</td><td><select className={`status-select status-${statusClass(job.status)}`} value={job.returnOutcome === "Not repaired" ? "__not_repaired__" : job.status} disabled={!canEdit} aria-label={`Update status for ${job.serviceNumber}`} title={job.status === "Returned" ? "Select an active status to reopen this service." : undefined} onChange={(event) => { if (event.target.value === "__not_repaired__") { if (job.status !== "Returned") onNotRepaired(job); } else onUpdate({ ...job, status: event.target.value as ServiceStatus, readyAt: event.target.value === "Ready" ? new Date().toISOString() : job.readyAt }); }}>{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => <option key={status} value={status}>{serviceStatusLabel(status)}</option>)}{(job.status !== "Returned" || job.returnOutcome === "Not repaired") && <option value="__not_repaired__">Not repaired · Deliver device</option>}</select></td><td><span className="muted-cell">{job.deliveryOutDate ? dateLabel(job.deliveryOutDate) : "—"}</span></td><td>{job.deliveryOutPerson || "—"}</td><td><strong>{money(job.returnOutcome === "Not repaired" ? 0 : job.serviceAmount)}</strong></td><td><WhatsAppAction phone={job.contactNumber} customerName={job.customerName} /><button className="row-action" aria-label="View service details" title="View details" onClick={() => onView(job.id)}><ArrowRight size={15} /></button>{onEdit && <button className="row-action" aria-label="Edit service" title="Edit details" onClick={() => onEdit(job)}><Pencil size={15} /></button>}{onDelete && <button className="row-action danger-action" aria-label="Delete service" title="Delete service" onClick={() => onDelete(job)}><Trash2 size={15} /></button>}{canEdit && due > 0 && <button className="row-action" aria-label="Record service payment" title="Record payment" onClick={() => onPayment(job.id)}><Plus size={15} /></button>}{settings && <button className="row-action" aria-label="Thermal invoice" title="Thermal invoice" onClick={() => printServiceInvoice(job, settings, true)}><Printer size={15} /></button>}</td></tr>;
   })}</tbody></table></div>;
 }
 
@@ -2586,7 +2659,7 @@ function ReadyPage({ services, vendorServices, vendors, onView, onPayment, onRet
   {canReturn && (
     <Button onClick={() => onReturn(job)} disabled={due > 0}>
       <Check size={15} />
-      {due > 0 ? "Payment pending" : "Mark returned"}
+      {due > 0 ? "Payment pending" : "Mark delivered"}
     </Button>
   )}
 </div>}
@@ -2607,7 +2680,7 @@ function ReadyPage({ services, vendorServices, vendors, onView, onPayment, onRet
           </div>
           <div className="ready-card-meta"><span>Out customer <strong>{service.deliveryCustomer || "—"}</strong></span><span>Delivery <strong>{service.deliveryDate ? dateLabel(service.deliveryDate) : "—"}</strong></span></div>
           {canReturn && <div className="ready-card-actions">
-            <Button onClick={() => onVendorStatusChange(service, "Returned")}><Check size={15} /> Mark returned</Button>
+            <Button onClick={() => onVendorStatusChange(service, "Returned")}><Check size={15} /> Mark delivered</Button>
           </div>}
         </article>;
       })}</div> : <div className="panel"><EmptyState icon={Store} title="No vendor services ready" detail="Vendor service records marked Ready will appear here." /></div>
@@ -2629,10 +2702,10 @@ function ServiceDetail({ service, vendor, settings, onBack, onPayment, onEdit, o
       <Button variant="secondary" onClick={() => printReceipt(service, settings)}><FileText size={15} /> Intake receipt</Button>
       <Button onClick={() => printServiceInvoice(service, settings, true)}><Printer size={15} /> Thermal bill</Button>
       <Button variant="secondary" onClick={() => printServiceInvoice(service, settings, false)}><Printer size={15} /> A4 invoice</Button>
-      {canEdit && service.status !== "Returned" && <Button variant="danger" onClick={() => onNotRepaired(service)}>Not repaired · Return device</Button>}
+      {canEdit && service.status !== "Returned" && <Button variant="danger" onClick={() => onNotRepaired(service)}>Not repaired · Deliver device</Button>}
     </PageHeader>
     <div className="detail-grid"><div className="detail-main">
-      <section className="panel detail-panel"><div className="panel-heading"><div><h2>Repair status</h2><p>Track the job from intake through handover.</p></div><select className={`status-select status-${statusClass(service.status)}`} value={service.status} disabled={!canEdit || service.status === "Returned"} onChange={(event) => onUpdate({ ...service, status: event.target.value as ServiceStatus, readyAt: event.target.value === "Ready" ? new Date().toISOString() : service.readyAt, deliveryOutDate: event.target.value === "Returned" ? new Date().toISOString() : service.deliveryOutDate })}>{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => <option key={status}>{status}</option>)}</select></div><div className="status-timeline">{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status, index) => { const completed = (["Received", "In progress", "Ready", "Returned"] as string[]).indexOf(service.status) >= index; return <div className={`timeline-step ${completed ? "done" : ""}`} key={status}><span>{completed ? <Check size={13} /> : index + 1}</span><strong>{status}</strong>{index < 3 && <i />}</div>; })}</div></section>
+      <section className="panel detail-panel"><div className="panel-heading"><div><h2>Repair status</h2><p>Track the job from intake through handover.</p></div><select className={`status-select status-${statusClass(service.status)}`} value={service.returnOutcome === "Not repaired" ? "__not_repaired__" : service.status} disabled={!canEdit} title={service.status === "Returned" ? "Select an active status to reopen this service." : undefined} onChange={(event) => { if (event.target.value === "__not_repaired__") { if (service.status !== "Returned") onNotRepaired(service); } else onUpdate({ ...service, status: event.target.value as ServiceStatus, readyAt: event.target.value === "Ready" ? new Date().toISOString() : service.readyAt, deliveryOutDate: event.target.value === "Returned" ? new Date().toISOString() : service.deliveryOutDate }); }}>{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => <option key={status} value={status}>{serviceStatusLabel(status)}</option>)}{(service.status !== "Returned" || service.returnOutcome === "Not repaired") && <option value="__not_repaired__">Not repaired · Deliver device</option>}</select></div><div className="status-timeline">{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status, index) => { const completed = (["Received", "In progress", "Ready", "Returned"] as string[]).indexOf(service.status) >= index; return <div className={`timeline-step ${completed ? "done" : ""}`} key={status}><span>{completed ? <Check size={13} /> : index + 1}</span><strong>{serviceStatusLabel(status)}</strong>{index < 3 && <i />}</div>; })}</div></section>
       <section className="panel detail-panel"><div className="panel-heading"><div><h2>Device & issue</h2><p>What came in, and what needs attention.</p></div></div><div className="detail-fields"><DetailField label="Customer" value={service.customerName} /><DetailField label="Contact number" value={service.contactNumber} /><DetailField label="Customer address" value={service.customerAddress || "Not recorded"} /><DetailField label={service.category === "Accessories" ? "Product" : "Device"} value={deviceLabel(service)} /><DetailField label="Service vendor" value={vendor ? `${vendor.name} · ${vendor.phone}` : "Not assigned"} /><DetailField label="IMEI" value={service.imei || "Not recorded"} /><DetailField label="Reported fault" value={service.reportedFault} /><DetailField label="Received condition" value={service.receivedConditions.join(", ") || "Not specified"} /><DetailField label="Technician notes" value={service.technicianNotes || "—"} /><DetailField label="Additional remarks" value={service.remarks || "—"} /></div></section>
       <section className="panel detail-panel"><div className="panel-heading">
   <div>
@@ -2641,7 +2714,7 @@ function ServiceDetail({ service, vendor, settings, onBack, onPayment, onEdit, o
   </div>
 </div>{(service.payments.length || (service.refunds?.length ?? 0)) ? <div className="payment-history">{service.payments.map((payment) => <div className="payment-row" key={payment.id}><span className="payment-method-icon"><CreditCard size={15} /></span><span><strong>Amount received</strong><small>{dateLabel(payment.date)}{payment.notes ? ` · ${payment.notes}` : ""}</small></span><strong className="paid-amount">{money(payment.amount)}</strong></div>)}{(service.refunds ?? []).map((refund) => <div className="payment-row" key={refund.id}><span className="payment-method-icon"><ArrowLeft size={15} /></span><span><strong>Returned to customer</strong><small>{dateLabel(refund.date)}{refund.notes ? ` · ${refund.notes}` : ""}</small></span><strong className="returned-amount" style={{ color: "#dc2626" }}>− {money(refund.amount)}</strong></div>)}</div> : <div className="quiet-empty">No payments recorded yet.</div>}</section>
       {(service.deliveryHistory?.length ?? 0) > 0 && <section className="panel detail-panel"><div className="panel-heading"><div><h2>Delivery history</h2><p>Recorded handovers for this device.</p></div></div><div className="payment-history">{service.deliveryHistory?.slice().reverse().map((entry, index) => <div className="payment-row" key={`${entry.date}-${index}`}><span className="payment-method-icon"><CheckCircle2 size={15} /></span><span><strong>Handed over to customer</strong><small>{dateLabel(entry.date)} · Picked up by {entry.person}{entry.staff ? ` · Returned by ${entry.staff}` : ""}{entry.remarks ? ` · ${entry.remarks}` : ""}</small></span></div>)}</div></section>}
-    </div><aside className="detail-aside"><div className="panel total-card"><div className="total-card-title"><span className="total-icon amber-icon"><Wrench size={17} /></span><span><strong>Service balance</strong><small>{service.returnOutcome === "Not repaired" ? "Refund" : service.status}</small></span></div><div className="total-lines"><span>Service amount <strong>{money(service.returnOutcome === "Not repaired" ? 0 : service.serviceAmount)}</strong></span><span>Discount <strong>− {money(service.discount)}</strong></span><span>Net advance received <strong>{money(servicePaid(service))}</strong></span>{(service.refunds?.length ?? 0) > 0 && <span>Advance refunded <strong>− {money((service.refunds ?? []).reduce((sum, refund) => sum + refund.amount, 0))}</strong></span>}<div className="total-final"><span>Balance due</span><strong>{money(due)}</strong></div></div>{canEdit && due > 0 && <Button className="btn-full" onClick={() => onPayment(service.id)}><CreditCard size={15} /> Record payment</Button>}<Button variant="secondary" className="btn-full" style={{ marginTop: 8 }} onClick={() => printServiceInvoice(service, settings, true)}><Printer size={15} /> Print thermal bill</Button></div>{service.deliveryOutDate && <div className="panel delivery-note"><CheckCircle2 size={17} /><strong>{service.returnOutcome === "Not repaired" ? "Returned · Not repaired" : "Device returned"}</strong><span>{dateLabel(service.deliveryOutDate)}{service.deliveryOutPerson ? ` · Picked up by ${service.deliveryOutPerson}` : ""}{service.deliveryOutStaff ? ` · Returned by ${service.deliveryOutStaff}` : ""}</span>{service.deliveryRemarks && <small>{service.deliveryRemarks}</small>}</div>}</aside></div>
+    </div><aside className="detail-aside"><div className="panel total-card"><div className="total-card-title"><span className="total-icon amber-icon"><Wrench size={17} /></span><span><strong>Service balance</strong><small>{service.returnOutcome === "Not repaired" ? "Refund" : serviceStatusLabel(service.status)}</small></span></div><div className="total-lines"><span>Service amount <strong>{money(service.returnOutcome === "Not repaired" ? 0 : service.serviceAmount)}</strong></span><span>Discount <strong>− {money(service.discount)}</strong></span><span>Net advance received <strong>{money(servicePaid(service))}</strong></span>{(service.refunds?.length ?? 0) > 0 && <span>Advance refunded <strong>− {money((service.refunds ?? []).reduce((sum, refund) => sum + refund.amount, 0))}</strong></span>}<div className="total-final"><span>Balance due</span><strong>{money(due)}</strong></div></div>{canEdit && due > 0 && <Button className="btn-full" onClick={() => onPayment(service.id)}><CreditCard size={15} /> Record payment</Button>}<Button variant="secondary" className="btn-full" style={{ marginTop: 8 }} onClick={() => printServiceInvoice(service, settings, true)}><Printer size={15} /> Print thermal bill</Button></div>{service.deliveryOutDate && <div className="panel delivery-note"><CheckCircle2 size={17} /><strong>{service.returnOutcome === "Not repaired" ? "Delivered · Not repaired" : "Device delivered"}</strong><span>{dateLabel(service.deliveryOutDate)}{service.deliveryOutPerson ? ` · Picked up by ${service.deliveryOutPerson}` : ""}{service.deliveryOutStaff ? ` · Delivered by ${service.deliveryOutStaff}` : ""}</span>{service.deliveryRemarks && <small>{service.deliveryRemarks}</small>}</div>}</aside></div>
   </>;
 }
 
@@ -2942,7 +3015,7 @@ function printServiceInvoice(service: ServiceJob, settings: ShopSettings, forceT
       </div>
       <div>
         <div class="muted">JOB DETAILS:</div>
-        <div><strong>Status: ${escapeHtml(service.returnOutcome === "Not repaired" ? "Returned · Not repaired" : service.status)}</strong></div>
+        <div><strong>Status: ${escapeHtml(service.returnOutcome === "Not repaired" ? "Delivered · Not repaired" : serviceStatusLabel(service.status))}</strong></div>
         ${service.deliveryOutPerson ? `<div class="muted">Handed over to: ${escapeHtml(service.deliveryOutPerson)}</div>` : ""}
       </div>
     </div>
@@ -3108,7 +3181,7 @@ function CustomersPage({ customers, sales, services, vendors, vendorServices, se
             <div className="table-scroll">
               <table className="data-table">
                 <thead><tr><th>SERVICE BILL</th><th>DEVICE</th><th>REPORTED FAULT</th><th>STATUS</th><th>DATE</th></tr></thead>
-                <tbody>{customerServices.map((service) => <tr key={service.id}><td>{service.serviceNumber}</td><td>{deviceLabel(service)}</td><td>{service.reportedFault}</td><td><StatusBadge status={service.status} /></td><td>{dateLabel(service.inDate)}</td></tr>)}</tbody>
+                <tbody>{customerServices.map((service) => <tr key={service.id}><td>{service.serviceNumber}</td><td>{deviceLabel(service)}</td><td>{service.reportedFault}</td><td><StatusBadge status={serviceStatusLabel(service.status)} /></td><td>{dateLabel(service.inDate)}</td></tr>)}</tbody>
               </table>
             </div>
           ) : <div className="quiet-empty">No service jobs recorded for this customer.</div>}
@@ -3384,7 +3457,7 @@ const filtered = customers.filter((customer) => {
           <td>
             {ownServices.map((service) => (
               <div key={service.id}>
-                <StatusBadge status={service.status} />
+                <StatusBadge status={serviceStatusLabel(service.status)} />
               </div>
             ))}
           </td>
@@ -3532,7 +3605,7 @@ function ServiceVendorsPage({ vendors, vendorServices, search, onSearch, selecte
             <td>{service.customerName}</td>
             <td><strong>{vendorServiceProduct(service)}</strong></td>
             <td>{service.customerNumber}</td>
-            <td>{service.returnOutcome === "Not repaired" ? <StatusBadge status="Refund" /> : <select className={`status-select status-${statusClass(service.status)}`} value={service.status} disabled={!canEdit || service.status === "Returned" || service.returnOutcome === "Not repaired"} aria-label={`Update status for ${service.serviceNumber}`} title={service.status === "Returned" || service.returnOutcome === "Not repaired" ? "This vendor service has already been delivered and its status is locked." : undefined} onChange={(event) => { if (event.target.value === "__not_repaired__") onMarkNotRepaired(service); else onStatusChange(service, event.target.value as ServiceStatus); }}>{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => <option key={status} value={status}>{status === "Returned" ? "Delivered" : status}</option>)}<option value="__not_repaired__">Not repaired · Deliver device</option></select>}</td>
+            <td><select className={`status-select status-${statusClass(service.status)}`} value={service.returnOutcome === "Not repaired" ? "__not_repaired__" : service.status} disabled={!canEdit} aria-label={`Update status for ${service.serviceNumber}`} title={service.status === "Returned" ? "Select an active status to reopen this vendor service." : undefined} onChange={(event) => { if (event.target.value === "__not_repaired__") { if (service.status !== "Returned") onMarkNotRepaired(service); } else onStatusChange(service, event.target.value as ServiceStatus); }}>{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => <option key={status} value={status}>{serviceStatusLabel(status)}</option>)}{(service.status !== "Returned" || service.returnOutcome === "Not repaired") && <option value="__not_repaired__">Not repaired · Deliver device</option>}</select></td>
             <td><span className="muted-cell">{service.deliveryDate ? dateLabel(service.deliveryDate) : "—"}</span></td>
             <td>{service.deliveryCustomer || "—"}</td>
             <td><strong>{money(service.serviceCharge)}</strong></td>
@@ -3729,34 +3802,6 @@ function VendorServiceModal({ vendor, initialServiceNumber, onClose, onSave }: {
   </div><div className="modal-footer"><Button variant="ghost" onClick={onClose}>Cancel</Button><Button type="submit" disabled={saving}>{saving ? "Saving…" : <><Plus size={15} /> Save service</>}</Button></div></form></div>;
 }
 
-function VendorServiceNotRepairedConfirm({ service, onCancel, onConfirm }: {
-  service: VendorService;
-  onCancel: () => void;
-  onConfirm: (serviceCharge: number) => Promise<void>;
-}) {
-  const [serviceCharge, setServiceCharge] = useState(String(service.serviceCharge ?? 0));
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-  const confirm = async (event: FormEvent) => {
-    event.preventDefault();
-    const parsedCharge = Number(serviceCharge);
-    if (!Number.isFinite(parsedCharge) || parsedCharge < 0) {
-      setError("Enter a valid service charge (0 or more).");
-      return;
-    }
-    setSaving(true);
-    setError("");
-    try {
-      await onConfirm(parsedCharge);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not deliver this device.");
-    } finally {
-      setSaving(false);
-    }
-  };
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (!saving && event.target === event.currentTarget) onCancel(); }}><form className="modal-box compact-modal" role="dialog" aria-modal="true" aria-labelledby="vendor-not-repaired-title" onSubmit={confirm}><div className="modal-header"><div><span className="eyebrow">{service.serviceNumber}</span><h2 id="vendor-not-repaired-title">Not repaired · Deliver device?</h2></div><button className="icon-btn" type="button" disabled={saving} onClick={onCancel} aria-label="Close"><X size={18} /></button></div><div className="modal-fields"><p>Are you sure you want to mark this vendor service as delivered without repair?</p><FormField label="Service charge (₹)"><input className="input" type="number" min="0" step="any" value={serviceCharge} onChange={(event) => setServiceCharge(event.target.value)} required /><span className="field-hint">Fetched from {service.customerName}&apos;s service record.</span></FormField>{error && <span className="field-error">{error}</span>}</div><div className="modal-footer"><Button variant="ghost" type="button" disabled={saving} onClick={onCancel}>Cancel</Button><Button variant="danger" type="submit" disabled={saving}>{saving ? "Saving…" : "Yes, deliver device"}</Button></div></form></div>;
-}
-
 function VendorServiceDetailModal({
   service,
   vendor,
@@ -3862,7 +3907,7 @@ function VendorServiceDetailModal({
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <span style={{ fontSize: 15, color: "#718096" }}>Status:</span>
-                  <StatusBadge status={service.returnOutcome === "Not repaired" ? "Refund" : (service.status === "Returned" ? "Delivered" as any : service.status)} />
+                  <StatusBadge status={service.returnOutcome === "Not repaired" ? "Refund" : serviceStatusLabel(service.status)} />
                 </div>
                 <div style={{ fontSize: 15, color: "#718096" }}>
                   In date: <strong>{dateLabel(service.inDate)}</strong>
@@ -4725,7 +4770,7 @@ function ReportsPage({ data, revenuePeriod, setRevenuePeriod, canViewSales, canV
         service.contactNumber,
         `${service.brand} ${service.mobileModel}`,
         service.reportedFault,
-        service.status,
+        serviceStatusLabel(service.status),
         pdfMoney(service.serviceAmount - service.discount),
         pdfMoney(paid),
         pdfMoney(balance),
@@ -4751,7 +4796,7 @@ function ReportsPage({ data, revenuePeriod, setRevenuePeriod, canViewSales, canV
     <RevenueAnalytics data={data} period={revenuePeriod} onPeriodChange={setRevenuePeriod} canViewSales={canViewSales} canViewServices={canViewServices} />
     <section className="panel report-filter"><div><strong>Report period</strong><span>Choose a date range for your records.</span></div><div className="date-range"><label>From<input className="input" type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label><ArrowRight size={15} /><label>To<input className="input" type="date" value={to} onChange={(event) => setTo(event.target.value)} /></label><button className="text-link" onClick={() => { setFrom(""); setTo(""); }}>Clear</button></div></section>
     <div className="report-metrics">{[{ label: "Sales billed", value: money(salesTotal), note: `${filteredSales.length} invoices`, icon: CreditCard }, { label: "Service revenue", value: money(filteredServices.reduce((sum, item) => sum + item.serviceAmount - item.discount, 0)), note: `${filteredServices.length} jobs`, icon: Wrench }, { label: "Collected", value: money(collected), note: "Sales & service payments", icon: CheckCircle2 }, { label: "Outstanding", value: money(due), note: "Remaining balances", icon: Clock3 }].map(({ label, value, note, icon: Icon }) => <div className="panel report-metric" key={label}><span className="metric-icon blue"><Icon size={17} /></span><span>{label}<strong>{value}</strong><small>{note}</small></span></div>)}</div>
-    <div className="reports-grid"><section className="panel report-chart-panel"><div className="panel-heading"><div><h2>Revenue over time</h2><p>Filtered sales, service, and vendor service totals</p></div></div>{filteredSales.length + filteredServices.length + filteredVendorServices.length ? <div className="chart-wrap"><ResponsiveContainer width="100%" height="100%"><AreaChart data={chartForPeriod({ ...EMPTY_DATA, sales: filteredSales, services: filteredServices, vendorServices: filteredVendorServices }, "Month")}><CartesianGrid stroke="#eef1f6" strokeDasharray="3 5" vertical={false} /><XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fontSize: 16, fill: "#98a1b3" }} /><YAxis axisLine={false} tickLine={false} tick={{ fontSize: 16, fill: "#98a1b3" }} /><Tooltip formatter={(value) => money(Number(value))} /><Area type="monotone" dataKey="sales" name="Sales" stroke="#4777f5" fill="#4777f5" fillOpacity={0.12} /><Area type="monotone" dataKey="services" name="Services" stroke="#22ad94" fill="#22ad94" fillOpacity={0.12} /><Area type="monotone" dataKey="vendorServices" name="Vendor services" stroke="#8c71e8" fill="#8c71e8" fillOpacity={0.12} /></AreaChart></ResponsiveContainer></div> : <EmptyState icon={BarChart3} title="Your reports will grow with you" detail="Add sales and service jobs to see your revenue trends." />}</section><section className="panel report-status-panel"><div className="panel-heading"><div><h2>Service status</h2><p>Jobs by current stage</p></div></div>{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => { const count = filteredServices.filter((service) => service.status === status).length; const ratio = filteredServices.length ? count / filteredServices.length * 100 : 0; return <div className="report-status" key={status}><div><span>{status}</span><strong>{count}</strong></div><div className="progress-track"><i className={`progress-${statusClass(status)}`} style={{ width: `${ratio}%` }} /></div></div>; })}</section></div>
+    <div className="reports-grid"><section className="panel report-chart-panel"><div className="panel-heading"><div><h2>Revenue over time</h2><p>Filtered sales, service, and vendor service totals</p></div></div>{filteredSales.length + filteredServices.length + filteredVendorServices.length ? <div className="chart-wrap"><ResponsiveContainer width="100%" height="100%"><AreaChart data={chartForPeriod({ ...EMPTY_DATA, sales: filteredSales, services: filteredServices, vendorServices: filteredVendorServices }, "Month")}><CartesianGrid stroke="#eef1f6" strokeDasharray="3 5" vertical={false} /><XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fontSize: 16, fill: "#98a1b3" }} /><YAxis axisLine={false} tickLine={false} tick={{ fontSize: 16, fill: "#98a1b3" }} /><Tooltip formatter={(value) => money(Number(value))} /><Area type="monotone" dataKey="sales" name="Sales" stroke="#4777f5" fill="#4777f5" fillOpacity={0.12} /><Area type="monotone" dataKey="services" name="Services" stroke="#22ad94" fill="#22ad94" fillOpacity={0.12} /><Area type="monotone" dataKey="vendorServices" name="Vendor services" stroke="#8c71e8" fill="#8c71e8" fillOpacity={0.12} /></AreaChart></ResponsiveContainer></div> : <EmptyState icon={BarChart3} title="Your reports will grow with you" detail="Add sales and service jobs to see your revenue trends." />}</section><section className="panel report-status-panel"><div className="panel-heading"><div><h2>Service status</h2><p>Jobs by current stage</p></div></div>{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => { const count = filteredServices.filter((service) => service.status === status).length; const ratio = filteredServices.length ? count / filteredServices.length * 100 : 0; return <div className="report-status" key={status}><div><span>{serviceStatusLabel(status)}</span><strong>{count}</strong></div><div className="progress-track"><i className={`progress-${statusClass(status)}`} style={{ width: `${ratio}%` }} /></div></div>; })}</section></div>
     {canViewServices && <VendorAnalytics data={data} period={revenuePeriod} />}
   </>;
 }
@@ -5001,30 +5046,43 @@ function PaymentModal({ total, paid, onClose, onSave }: {
   return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><form className="modal-box compact-modal" onSubmit={submit}><div className="modal-header"><div><span className="eyebrow">PAYMENT ENTRY</span><h2>Record a payment</h2></div><button className="icon-btn" type="button" onClick={onClose} aria-label="Close"><X size={18} /></button></div><div className="payment-due-banner"><span>Remaining balance</span><strong>{money(due)}</strong></div><div className="modal-fields"><FormField label="Amount received (₹)"><input className="input" type="number" min="0.01" step="0.01" max={due} value={amount} onChange={(event) => setAmount(event.target.value)} autoFocus /></FormField><FormField label="Notes (optional)"><input className="input" value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="Reference or short note" /></FormField>{error && <span className="field-error">{error}</span>}</div><div className="modal-footer"><Button variant="ghost" onClick={onClose}>Cancel</Button><Button type="submit" disabled={saving}>{saving ? "Saving…" : <><Check size={15} /> Save payment</>}</Button></div></form></div>;
 }
 
-function DeliveryModal({ service, onCancel, onSave }: {
+function DeliveryModal({ service, taxRate, onCancel, onSave }: {
   service: ServiceJob;
+  taxRate: number;
   onCancel: () => void;
-  onSave: (delivery: Pick<ServiceJob, "deliveryOutDate" | "deliveryOutPerson" | "deliveryRemarks">) => Promise<void>;
+  onSave: (delivery: Pick<ServiceJob, "deliveryOutDate" | "deliveryOutPerson" | "deliveryRemarks" | "serviceAmount" | "tax" | "finalAmount">) => Promise<void>;
 }) {
-  const [date, setDate] = useState(dateInputValue());
-  const [customerName, setCustomerName] = useState("");
+  const [date, setDate] = useState(service.deliveryOutDate?.slice(0, 10) || dateInputValue());
+  const [customerName, setCustomerName] = useState(service.deliveryOutPerson || service.customerName);
+  const [serviceCharge, setServiceCharge] = useState(String(service.serviceAmount));
   const [remarks, setRemarks] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    const parsedCharge = Number(serviceCharge);
+    if (!Number.isFinite(parsedCharge) || parsedCharge < 0) { setError("Enter a valid service charge (0 or more)."); return; }
+    if (parsedCharge < service.discount) { setError("Service charge cannot be less than the discount."); return; }
     if (!customerName.trim()) { setError("Enter the name of the customer picking up the device."); return; }
     if (!date) { setError("Choose the handover date."); return; }
+    const tax = Math.round((parsedCharge * taxRate / 100 + Number.EPSILON) * 100) / 100;
+    if (parsedCharge - service.discount + tax > servicePaid(service)) { setError("The service charge cannot exceed payments already received."); return; }
     setSaving(true);
+    setError("");
     try {
       await onSave({
         deliveryOutDate: businessDateTime(date),
         deliveryOutPerson: customerName.trim(),
         deliveryRemarks: remarks.trim(),
+        serviceAmount: parsedCharge,
+        tax,
+        finalAmount: Math.max(0, parsedCharge - service.discount + tax),
       });
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not save delivery details.");
     } finally { setSaving(false); }
   };
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}><form className="modal-box compact-modal" onSubmit={submit}><div className="modal-header"><div><span className="eyebrow">SERVICE HANDOVER</span><h2>Mark device as returned?</h2></div><button className="icon-btn" type="button" onClick={onCancel} aria-label="Close"><X size={18} /></button></div><p className="delivery-modal-copy"><strong>{service.serviceNumber}</strong> · {service.customerName}<br />Confirm the handover details before closing this job.</p><div className="modal-fields"><FormField label="Delivery out date"><input className="input" type="date" value={date} onChange={(event) => setDate(event.target.value)} /></FormField><FormField label="Customer picking up"><input className="input" value={customerName} onChange={(event) => setCustomerName(event.target.value)} placeholder="Customer name" autoFocus /></FormField><FormField label="Delivery remarks (optional)"><textarea className="input textarea" value={remarks} onChange={(event) => setRemarks(event.target.value)} placeholder="Notes about the handover" /></FormField>{error && <span className="field-error">{error}</span>}</div><div className="modal-footer"><Button variant="ghost" onClick={onCancel}>Cancel</Button><Button type="submit" disabled={saving}>{saving ? "Saving…" : <><Check size={15} /> Confirm handover</>}</Button></div></form></div>;
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}><form className="modal-box compact-modal" onSubmit={submit}><div className="modal-header"><div><span className="eyebrow">{service.customerName.toUpperCase()} · {service.serviceNumber}</span><h2>Delivery details</h2></div><button className="icon-btn" type="button" onClick={onCancel} aria-label="Close"><X size={18} /></button></div><div className="modal-fields"><FormField label="Delivery date"><input className="input" type="date" value={date} onChange={(event) => setDate(event.target.value)} required /><span className="field-hint">Defaults to today.</span></FormField><FormField label="Out customer"><input className="input" value={customerName} onChange={(event) => setCustomerName(event.target.value)} placeholder="Name of the person receiving the device" required /></FormField><FormField label="Service charge (₹)"><input className="input" type="number" min="0" step="any" value={serviceCharge} onChange={(event) => setServiceCharge(event.target.value)} required /><span className="field-hint">Fetched from {service.customerName}&apos;s service record.</span></FormField><FormField label="Delivery remarks (optional)"><textarea className="input textarea" value={remarks} onChange={(event) => setRemarks(event.target.value)} placeholder="Notes about the handover" /></FormField>{error && <span className="field-error">{error}</span>}</div><div className="modal-footer"><Button variant="ghost" type="button" onClick={onCancel}>Cancel</Button><Button type="submit" disabled={saving}>{saving ? "Saving…" : <><Check size={15} /> Save delivery details</>}</Button></div></form></div>;
 }
 
 function NotRepairedModal({ service, refundable, onCancel, onSave }: {
@@ -5044,19 +5102,24 @@ function NotRepairedModal({ service, refundable, onCancel, onSave }: {
     if (!date) { setError("Choose the return date."); return; }
     if (!Number.isFinite(amount) || amount < 0 || amount > refundable) { setError(`Refund must be between ₹0 and ${money(refundable)}.`); return; }
     setSaving(true);
+    setError("");
     try { await onSave({ deliveryOutDate: businessDateTime(date), deliveryOutPerson: customerName.trim(), deliveryRemarks: remarks.trim(), refundAmount: Math.round(amount * 100) / 100 }); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "Could not complete the return."); }
     finally { setSaving(false); }
   };
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}><form className="modal-box compact-modal" onSubmit={submit}><div className="modal-header"><div><span className="eyebrow">SERVICE CLOSURE</span><h2>Return without repair</h2></div><button className="icon-btn" type="button" onClick={onCancel} aria-label="Close"><X size={18} /></button></div><p className="delivery-modal-copy"><strong>{service.serviceNumber}</strong> · {service.customerName}<br />Confirm the device handover and refund any advance collected.</p><div className="payment-required-summary"><div><span>Advance received</span><strong>{money(paymentTotal(service.payments))}</strong></div><div><span>Already refunded</span><strong>{money(paymentTotal(service.payments) - refundable)}</strong></div><div className="payment-required-due"><span>Available to refund</span><strong>{money(refundable)}</strong></div></div><div className="modal-fields"><FormField label="Refund amount (₹)"><input className="input" type="number" min="0" step="0.01" max={refundable} value={refund} onChange={(event) => setRefund(event.target.value)} /></FormField><FormField label="Return date"><input className="input" type="date" value={date} onChange={(event) => setDate(event.target.value)} /></FormField><FormField label="Customer receiving device"><input className="input" value={customerName} onChange={(event) => setCustomerName(event.target.value)} /></FormField><FormField label="Remarks (optional)"><textarea className="input textarea" value={remarks} onChange={(event) => setRemarks(event.target.value)} /></FormField>{error && <span className="field-error">{error}</span>}</div><div className="modal-footer"><Button variant="ghost" onClick={onCancel}>Cancel</Button><Button type="submit" variant="danger" disabled={saving}>{saving ? "Saving…" : "Confirm return & refund"}</Button></div></form></div>;
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}><form className="modal-box compact-modal" onSubmit={submit}><div className="modal-header"><div><span className="eyebrow">{service.customerName.toUpperCase()} · {service.serviceNumber}</span><h2>Delivery details</h2></div><button className="icon-btn" type="button" onClick={onCancel} aria-label="Close"><X size={18} /></button></div><p className="delivery-modal-copy">This device will be delivered without repair. Record the handover and any advance refund.</p><div className="payment-required-summary"><div><span>Advance received</span><strong>{money(paymentTotal(service.payments))}</strong></div><div><span>Already refunded</span><strong>{money(paymentTotal(service.payments) - refundable)}</strong></div><div className="payment-required-due"><span>Available to refund</span><strong>{money(refundable)}</strong></div></div><div className="modal-fields"><FormField label="Delivery date"><input className="input" type="date" value={date} onChange={(event) => setDate(event.target.value)} required /></FormField><FormField label="Out customer"><input className="input" value={customerName} onChange={(event) => setCustomerName(event.target.value)} required /></FormField><FormField label="Service charge (₹)"><input className="input" type="number" value="0" readOnly /><span className="field-hint">No service charge for a device returned without repair.</span></FormField><FormField label="Refund amount (₹)"><input className="input" type="number" min="0" step="0.01" max={refundable} value={refund} onChange={(event) => setRefund(event.target.value)} /></FormField><FormField label="Remarks (optional)"><textarea className="input textarea" value={remarks} onChange={(event) => setRemarks(event.target.value)} /></FormField>{error && <span className="field-error">{error}</span>}</div><div className="modal-footer"><Button variant="ghost" onClick={onCancel}>Cancel</Button><Button type="submit" variant="danger" disabled={saving}>{saving ? "Saving…" : "Save delivery details"}</Button></div></form></div>;
 }
 
 function Pagination({ page, pages, total, pageSize, onPage }: { page: number; pages: number; total: number; pageSize: number; onPage: (page: number) => void }) {
   return <div className="pagination"><span>Showing <strong>{(page - 1) * pageSize + 1}–{Math.min(page * pageSize, total)}</strong> of <strong>{total}</strong></span><div><button aria-label="Previous page" disabled={page <= 1} onClick={() => onPage(page - 1)}><ChevronLeft size={16} /></button><span>Page {page} of {pages}</span><button aria-label="Next page" disabled={page >= pages} onClick={() => onPage(page + 1)}><ChevronRight size={16} /></button></div></div>;
 }
 
-function StatusBadge({ status }: { status: PaymentStatus | ServiceStatus | "Refund" }) {
+function StatusBadge({ status }: { status: PaymentStatus | ServiceStatus | "Delivered" | "Refund" }) {
   return <span className={`status-badge status-${statusClass(status)}`}><i />{status}</span>;
+}
+
+function serviceStatusLabel(status: ServiceStatus): ServiceStatus | "Delivered" {
+  return status === "Returned" ? "Delivered" : status;
 }
 
 function statusClass(status: string): string {

@@ -24,7 +24,13 @@ export type VendorService = {
   product?: string; brand?: string; mobileModel?: string; customerNumber: string; customerAddress?: string; status: ServiceStatus;
   returnOutcome?: "Not repaired";
   receivedCondition: string; fault?: string; deliveryDate?: string; deliveryCustomer?: string;
+  deliveryHistory?: Array<{ date: string; customer: string }>;
   serviceCharge: number; tax?: number; createdAt: string;
+};
+export type VendorServiceChanges = Omit<Partial<VendorService>, "returnOutcome" | "deliveryDate" | "deliveryCustomer"> & {
+  returnOutcome?: VendorService["returnOutcome"] | null;
+  deliveryDate?: VendorService["deliveryDate"] | null;
+  deliveryCustomer?: VendorService["deliveryCustomer"] | null;
 };
 export type ProductCategory = "Electronics" | "Accessories";
 export type ProductLine = { id: string; category?: ProductCategory; brand: string; model: string; productName?: string; imei: string; quantity: number; rate: number; discount: number };

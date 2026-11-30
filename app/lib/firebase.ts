@@ -26,7 +26,7 @@ import {
 } from "firebase/firestore";
 import type {
   Customer, EmployeeAccount, EmployeeModule, EmployeePermissions,
-  Payment, ProductCategory, ProductLine, Sale, ServiceJob, ServiceVendor, ShopSettings, VendorService, WorkspaceData, WorkspaceIdentity,
+  Payment, ProductCategory, ProductLine, Sale, ServiceJob, ServiceVendor, ShopSettings, VendorService, VendorServiceChanges, WorkspaceData, WorkspaceIdentity,
 } from "./types";
 import { ADMIN_PERMISSIONS, DEFAULT_SETTINGS, NO_EMPLOYEE_PERMISSIONS } from "./types";
 
@@ -373,7 +373,7 @@ export async function createVendorService(
 
 export async function updateVendorService(
   serviceId: string,
-  changes: Partial<VendorService>,
+  changes: VendorServiceChanges,
 ): Promise<void> {
   const payload = await vendorApiRequest("/api/vendor-services", "PATCH", { serviceId, ...changes });
   if (!isRecord(payload) || payload.success !== true) {
@@ -484,7 +484,8 @@ export async function changeServiceStatus(
   recordId: string,
   status: ServiceJob["status"],
   delivery?: Pick<ServiceJob, "readyAt" | "deliveryOutDate" | "deliveryOutPerson" | "deliveryRemarks">
-    & Partial<Pick<ServiceJob, "returnOutcome" | "refundAmount">>,
+    & Partial<Pick<ServiceJob, "returnOutcome" | "refundAmount" | "serviceAmount" | "tax">>
+    & { reopen?: true },
 ): Promise<void> {
   await mutateRecord(uid, {
     action: "service-status",

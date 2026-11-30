@@ -140,6 +140,9 @@ const patchSchema = z.discriminatedUnion("action", [
     readyAt: z.string().datetime().optional(),
     returnOutcome: z.enum(["Repaired", "Not repaired"]).optional(),
     refundAmount: z.number().finite().min(0).optional(),
+    serviceAmount: z.number().finite().min(0).optional(),
+    tax: z.number().finite().min(0).optional(),
+    reopen: z.literal(true).optional(),
   }).strict(),
   z.object({
     action: z.literal("service-vendor"),
@@ -522,12 +525,39 @@ export async function PATCH(request: Request) {
       const snapshot = await transaction.get(recordRef);
       if (!snapshot.exists) throw new Error("RECORD_NOT_FOUND");
       const record = snapshot.data()!;
-      if (record.status === "Returned") throw new Error("JOB_ALREADY_RETURNED");
+      if (record.status === "Returned" && !update.reopen) throw new Error("JOB_ALREADY_RETURNED");
+      if (update.reopen && (record.status !== "Returned" || update.status === "Returned")) {
+        throw new Error("INVALID_REOPEN");
+      }
       const patch: Record<string, unknown> = {
         status: update.status,
         updatedAt: FieldValue.serverTimestamp(),
       };
       if (update.status === "Ready") patch.readyAt = new Date().toISOString();
+      if (update.reopen) {
+        patch.returnOutcome = FieldValue.delete();
+        patch.deliveryOutDate = FieldValue.delete();
+        patch.deliveryOutPerson = FieldValue.delete();
+        patch.deliveryOutStaff = FieldValue.delete();
+        patch.deliveryOutStaffId = FieldValue.delete();
+        patch.deliveryRemarks = FieldValue.delete();
+        if (update.status !== "Ready") patch.readyAt = FieldValue.delete();
+        if (record.returnOutcome === "Not repaired") {
+          patch.refunds = [];
+          patch.refundAmount = FieldValue.delete();
+          patch.serviceAmount = 0;
+          patch.tax = 0;
+          patch.finalAmount = 0;
+          const recordedPayments = Array.isArray(record.payments)
+            ? record.payments as Array<{ id?: string }>
+            : [];
+          for (const payment of recordedPayments) {
+            if (payment.id) transaction.delete(db.doc(`shops/${uid}/payments/${payment.id}`));
+          }
+          patch.payments = [];
+          patch.paymentStatus = "Unpaid";
+        }
+      }
       if (update.status === "Returned") {
         const notRepaired = update.returnOutcome === "Not repaired";
         if ((!notRepaired && record.status !== "Ready") || !update.deliveryOutDate || !update.deliveryOutPerson) {
@@ -553,6 +583,9 @@ export async function PATCH(request: Request) {
           });
           patch.refunds = refunds;
           patch.returnOutcome = "Not repaired";
+          patch.serviceAmount = 0;
+          patch.tax = 0;
+          patch.finalAmount = 0;
 
           // A device returned unrepaired is not a completed paid service.
           // Remove its payment entries from both the service record and payment ledger.
@@ -568,6 +601,16 @@ export async function PATCH(request: Request) {
           patch.paymentStatus = "Unpaid";
         } else {
           patch.returnOutcome = "Repaired";
+          if (update.serviceAmount !== undefined) {
+            if (update.serviceAmount < Number(record.discount ?? 0)) throw new Error("SERVICE_CHARGE_BELOW_DISCOUNT");
+            const paid = sumPayments(Array.isArray(record.payments) ? record.payments as Array<{ amount: number }> : []);
+            const serviceAmount = rounded(update.serviceAmount);
+            const tax = rounded(update.tax ?? Number(record.tax ?? 0));
+            if (serviceAmount - Number(record.discount ?? 0) + tax > paid) throw new Error("SERVICE_BALANCE_DUE");
+            patch.serviceAmount = serviceAmount;
+            patch.tax = tax;
+            patch.finalAmount = rounded(serviceAmount - Number(record.discount ?? 0) + tax);
+          }
         }
         const history = Array.isArray(record.deliveryHistory) ? record.deliveryHistory : [];
         patch.deliveryHistory = [...history, {
@@ -595,7 +638,10 @@ export async function PATCH(request: Request) {
     if (message === "PAYMENT_EXCEEDS_BALANCE") return responseError("Payment cannot exceed the remaining balance.", 400);
     if (message === "HANDOVER_DETAILS_REQUIRED") return responseError("A ready job and delivery person are required before handover.", 400);
     if (message === "REFUND_EXCEEDS_ADVANCE") return responseError("Refund cannot exceed the unrefunded advance amount.", 400);
+    if (message === "SERVICE_CHARGE_BELOW_DISCOUNT") return responseError("Service charge cannot be less than the discount.", 400);
+    if (message === "SERVICE_BALANCE_DUE") return responseError("The service charge cannot exceed payments already received.", 400);
     if (message === "JOB_ALREADY_RETURNED") return responseError("This service job has already been returned.", 409);
+    if (message === "INVALID_REOPEN") return responseError("Choose an active status when reopening a delivered service job.", 400);
     if (message === "VENDOR_NOT_FOUND") return responseError("The selected service vendor could not be found.", 400);
     if (message === "VENDOR_DELETING") return responseError("This service vendor is being deleted. Select another vendor.", 409);
     console.error("Trusted record update failed.", error);

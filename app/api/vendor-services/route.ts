@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { FieldValue } from "firebase-admin/firestore";
 import { z } from "zod";
 import { actorHasAccess, adminDatabase, authenticatedActor } from "@/app/lib/firebase-admin";
 
@@ -40,9 +41,13 @@ const vendorServiceUpdateSchema = z.object({
   serviceNumber: z.string().trim().min(1).max(120).optional(),
   inDate: z.string().datetime().optional(),
   status: z.enum(["Received", "In progress", "Ready", "Returned"]).optional(),
-  returnOutcome: z.enum(["Not repaired"]).optional(),
-  deliveryDate: z.string().datetime().optional(),
-  deliveryCustomer: z.string().trim().max(120).optional(),
+  returnOutcome: z.enum(["Not repaired"]).nullable().optional(),
+  deliveryDate: z.string().datetime().nullable().optional(),
+  deliveryCustomer: z.string().trim().max(120).nullable().optional(),
+  deliveryHistory: z.array(z.object({
+    date: z.string().datetime(),
+    customer: z.string().trim().max(120),
+  }).strict()).optional(),
   serviceCharge: z.number().finite().min(0).optional(),
   tax: z.number().finite().min(0).optional(),
 }).strict().refine((value) => Object.keys(value).length > 1, {
@@ -122,13 +127,16 @@ export async function PATCH(request: Request) {
   const parsed = vendorServiceUpdateSchema.safeParse(raw);
   if (!parsed.success) return responseError(parsed.error.issues[0]?.message ?? "Vendor service update is invalid.", 400);
   try {
-    const ref = adminDatabase().doc(`shops/${actor.shopId}/vendorServices/${parsed.data.serviceId}`);
+    const { serviceId, ...rest } = parsed.data;
+    const ref = adminDatabase().doc(`shops/${actor.shopId}/vendorServices/${serviceId}`);
     const snapshot = await ref.get();
     if (!snapshot.exists) return responseError("Vendor service not found.", 404);
     const isRefund = parsed.data.returnOutcome === "Not repaired";
-    const { serviceId, ...rest } = parsed.data;
     const changes: Record<string, unknown> = {
       ...rest,
+      ...(rest.returnOutcome === null ? { returnOutcome: FieldValue.delete() } : {}),
+      ...(rest.deliveryDate === null ? { deliveryDate: FieldValue.delete() } : {}),
+      ...(rest.deliveryCustomer === null ? { deliveryCustomer: FieldValue.delete() } : {}),
       ...(isRefund ? { status: "Returned" as const, ...(parsed.data.serviceCharge === undefined ? { serviceCharge: 0 } : {}) } : {}),
     };
     await ref.update({ ...changes, updatedAt: new Date().toISOString() });
