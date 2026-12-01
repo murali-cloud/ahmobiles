@@ -1,7 +1,7 @@
 "use client";
 
 import {
-  Activity, ArrowLeft, ArrowRight, ArrowUpRight, BarChart3,
+  Activity, ArrowLeft, ArrowRight, ArrowUpRight, BarChart3, Calendar,
   Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ClipboardList,
   Clock3, CreditCard, Download, Eye, EyeOff, FileText, Filter, LayoutDashboard, LogOut, Menu, MoreHorizontal, Store,
   Pencil, Plus, Printer, ScanLine, Search, Settings, ShieldCheck, Smartphone, Trash2, Users, Wrench, X, Zap, MessageCircle,
@@ -50,8 +50,8 @@ const EMPTY_DATA: WorkspaceData = {
   sales: [], services: [], customers: [], vendors: [], vendorServices: [], settings: DEFAULT_SETTINGS,
 };
 type ChartPeriod = "Week" | "Month" | "Year" | "Custom";
-type RevenuePeriod = "Today" | "This week" | "This month" | "This year" | "All time";
-const REVENUE_PERIODS: RevenuePeriod[] = ["Today", "This week", "This month", "This year", "All time"];
+type RevenuePeriod = "Today" | "This week" | "This month" | "This year" | "All time" | "Custom";
+const REVENUE_PERIODS: RevenuePeriod[] = ["Today", "This week", "This month", "This year", "All time", "Custom"];
 
 function deviceLabel(item: { category?: ProductCategory; brand: string; mobileModel?: string; model?: string; productName?: string }): string {
   if (item.category === "Accessories" && item.productName) return item.productName;
@@ -213,10 +213,14 @@ function dateKey(value: string): string {
   return Number.isNaN(date.getTime()) ? "" : dateInputValue(date);
 }
 
-function isInRevenuePeriod(value: string, period: RevenuePeriod): boolean {
+function isInRevenuePeriod(value: string, period: RevenuePeriod, customFrom = "", customTo = ""): boolean {
   if (period === "All time") return true;
   const key = dateKey(value);
   if (!key) return false;
+  if (period === "Custom") {
+    if (customFrom && customTo && customFrom > customTo) return false;
+    return (!customFrom || key >= customFrom) && (!customTo || key <= customTo);
+  }
   const today = dateInputValue();
   if (key > today) return false;
   if (period === "Today") return key === today;
@@ -226,6 +230,14 @@ function isInRevenuePeriod(value: string, period: RevenuePeriod): boolean {
   const weekStart = new Date(`${today}T00:00:00Z`);
   weekStart.setUTCDate(weekStart.getUTCDate() - ((weekStart.getUTCDay() + 6) % 7));
   return key >= weekStart.toISOString().slice(0, 10);
+}
+
+function revenuePeriodLabel(period: RevenuePeriod, customFrom = "", customTo = ""): string {
+  if (period !== "Custom") return period;
+  if (customFrom && customTo) return `${dateLabel(businessDateTime(customFrom))} – ${dateLabel(businessDateTime(customTo))}`;
+  if (customFrom) return `From ${dateLabel(businessDateTime(customFrom))}`;
+  if (customTo) return `Until ${dateLabel(businessDateTime(customTo))}`;
+  return "Custom date";
 }
 
 function businessYear(date = new Date()): number {
@@ -501,6 +513,8 @@ export default function Workspace() {
   const [globalSearch, setGlobalSearch] = useState("");
   const [period, setPeriod] = useState<ChartPeriod>("Week");
   const [revenuePeriod, setRevenuePeriod] = useState<RevenuePeriod>("This month");
+  const [revenueFrom, setRevenueFrom] = useState("");
+  const [revenueTo, setRevenueTo] = useState("");
   const [chartFrom, setChartFrom] = useState("");
   const [chartTo, setChartTo] = useState("");
   const [modal, setModal] = useState<ReactNode>(null);
@@ -1564,6 +1578,8 @@ export default function Workspace() {
         onEdit={editCustomerDialog} />
     : route === "reports"
     ? <ReportsPage data={data} revenuePeriod={revenuePeriod} setRevenuePeriod={setRevenuePeriod}
+        revenueFrom={revenueFrom} setRevenueFrom={setRevenueFrom}
+        revenueTo={revenueTo} setRevenueTo={setRevenueTo}
         canViewSales={canViewModule("sales") || canViewModule("reports")}
         canViewServices={canViewModule("services") || canViewModule("reports")} />
     : route === "settings"
@@ -1574,7 +1590,7 @@ export default function Workspace() {
         try { await changeOwnPassword(currentPassword, newPassword); notify("Password changed."); }
         catch (reason) { notifyFromError(reason); throw reason; }
       }} />
-    : <Dashboard data={data} period={period} setPeriod={setPeriod} revenuePeriod={revenuePeriod} setRevenuePeriod={setRevenuePeriod} chartFrom={chartFrom} setChartFrom={setChartFrom} chartTo={chartTo} setChartTo={setChartTo}
+    : <Dashboard data={data} period={period} setPeriod={setPeriod} revenuePeriod={revenuePeriod} setRevenuePeriod={setRevenuePeriod} revenueFrom={revenueFrom} setRevenueFrom={setRevenueFrom} revenueTo={revenueTo} setRevenueTo={setRevenueTo} chartFrom={chartFrom} setChartFrom={setChartFrom} chartTo={chartTo} setChartTo={setChartTo}
         onCreateSale={() => navigate("/sales/create")}
         onCreateService={() => navigate("/services/create")}
         canCreateSale={canEditModule("sales")}
@@ -1727,22 +1743,27 @@ function AccessDenied() {
   return <div className="panel"><EmptyState icon={ShieldCheck} title="Access not granted" detail="Ask your shop administrator to enable this module or permission." /></div>;
 }
 
-function RevenueAnalytics({ data, period, onPeriodChange, canViewSales = true, canViewServices = true }: {
+function RevenueAnalytics({ data, period, onPeriodChange, customFrom = "", customTo = "", onFromChange, onToChange, canViewSales = true, canViewServices = true }: {
   data: WorkspaceData;
   period: RevenuePeriod;
   onPeriodChange: (period: RevenuePeriod) => void;
+  customFrom?: string;
+  customTo?: string;
+  onFromChange?: (value: string) => void;
+  onToChange?: (value: string) => void;
   canViewSales?: boolean;
   canViewServices?: boolean;
 }) {
   const periodSales = canViewSales
-    ? data.sales.filter((sale) => isInRevenuePeriod(sale.invoiceDate, period))
+    ? data.sales.filter((sale) => isInRevenuePeriod(sale.invoiceDate, period, customFrom, customTo))
     : [];
   const periodServices = canViewServices
-    ? data.services.filter((service) => isInRevenuePeriod(service.inDate, period))
+    ? data.services.filter((service) => isInRevenuePeriod(service.inDate, period, customFrom, customTo))
     : [];
   const periodVendorServices = canViewServices
-    ? data.vendorServices.filter((service) => isInRevenuePeriod(service.inDate, period))
+    ? data.vendorServices.filter((service) => isInRevenuePeriod(service.inDate, period, customFrom, customTo))
     : [];
+  const periodText = revenuePeriodLabel(period, customFrom, customTo);
 
   const salesRevenue = periodSales.reduce((sum, sale) => sum + sale.finalAmount, 0);
   const serviceRevenue = periodServices.reduce((sum, service) => sum + serviceNetRevenue(service), 0);
@@ -1770,21 +1791,24 @@ function RevenueAnalytics({ data, period, onPeriodChange, canViewSales = true, c
   ];
 
   return <section className="panel revenue-analytics-panel">
-    <div className="panel-heading"><div><h2>Revenue analytics</h2><p>Revenue for the selected period</p></div><label className="select-wrap"><span>Period</span><select aria-label="Revenue analytics period" value={period} onChange={(event) => onPeriodChange(event.target.value as RevenuePeriod)}>{REVENUE_PERIODS.map((option) => <option key={option}>{option}</option>)}</select><ChevronDown size={14} /></label></div>
+    <div className="panel-heading"><div><h2>Revenue analytics</h2><p>Revenue for the selected period</p></div><div className="heading-actions"><label className="select-wrap"><span>Period</span><select aria-label="Revenue analytics period" value={period} onChange={(event) => onPeriodChange(event.target.value as RevenuePeriod)}>{REVENUE_PERIODS.map((option) => <option key={option}>{option}</option>)}</select><ChevronDown size={14} /></label><Button variant={period === "Custom" ? "primary" : "secondary"} onClick={() => onPeriodChange(period === "Custom" ? "Today" : "Custom")}><Calendar size={15} /> Custom date</Button></div></div>
+    {period === "Custom" && <div className="date-range dashboard-date-range"><label>From<input aria-label="Revenue from date" className="input" type="date" value={customFrom} onChange={(event) => onFromChange?.(event.target.value)} /></label><ArrowRight size={15} /><label>To<input aria-label="Revenue to date" className="input" type="date" value={customTo} onChange={(event) => onToChange?.(event.target.value)} /></label><button className="text-link" type="button" onClick={() => { onFromChange?.(""); onToChange?.(""); }}>Clear</button></div>}
     {(canViewSales || canViewServices) && <div className="report-metrics revenue-completion-metrics">
-      <div className="panel report-metric"><span className="metric-icon green"><CheckCircle2 size={17} /></span><span>Complete Revenue<strong>{money(completeRevenue)}</strong><small>Payments received · {period}</small></span></div>
-      <div className="panel report-metric"><span className="metric-icon amber"><Clock3 size={17} /></span><span>Pending Revenue<strong>{money(pendingRevenue)}</strong><small>Outstanding balance · {period}</small></span></div>
+      <div className="panel report-metric"><span className="metric-icon green"><CheckCircle2 size={17} /></span><span>Complete Revenue<strong>{money(completeRevenue)}</strong><small>Payments received · {periodText}</small></span></div>
+      <div className="panel report-metric"><span className="metric-icon amber"><Clock3 size={17} /></span><span>Pending Revenue<strong>{money(pendingRevenue)}</strong><small>Outstanding balance · {periodText}</small></span></div>
     </div>}
-    <div className="report-metrics">{metrics.map(({ label, value, icon: Icon, accent }) => <div className="panel report-metric" key={label}><span className={`metric-icon ${accent}`}><Icon size={17} /></span><span>{label}<strong>{money(value)}</strong><small>{period}</small></span></div>)}</div>
+    <div className="report-metrics">{metrics.map(({ label, value, icon: Icon, accent }) => <div className="panel report-metric" key={label}><span className={`metric-icon ${accent}`}><Icon size={17} /></span><span>{label}<strong>{money(value)}</strong><small>{periodText}</small></span></div>)}</div>
   </section>;
 }
 
-function VendorAnalytics({ data, period, maxRows }: {
+function VendorAnalytics({ data, period, customFrom = "", customTo = "", maxRows }: {
   data: WorkspaceData;
   period: RevenuePeriod;
+  customFrom?: string;
+  customTo?: string;
   maxRows?: number;
 }) {
-  const periodServices = data.vendorServices.filter((service) => isInRevenuePeriod(service.inDate, period));
+  const periodServices = data.vendorServices.filter((service) => isInRevenuePeriod(service.inDate, period, customFrom, customTo));
   const analytics = data.vendors.map((vendor) => {
     const records = periodServices.filter((service) => service.vendorId === vendor.id);
     return {
@@ -1802,9 +1826,10 @@ function VendorAnalytics({ data, period, maxRows }: {
   </section>;
 }
 
-function Dashboard({ data, period, setPeriod, revenuePeriod, setRevenuePeriod, chartFrom, setChartFrom, chartTo, setChartTo, onCreateSale, onCreateService, canCreateSale, canCreateService, canViewSales, canViewServices, canViewCustomers, canOpenSales, canOpenServices, canOpenReady, canOpenCustomers, onSeeSales, onSeeServices, onSeeReady, onCustomer }: {
+function Dashboard({ data, period, setPeriod, revenuePeriod, setRevenuePeriod, revenueFrom, setRevenueFrom, revenueTo, setRevenueTo, chartFrom, setChartFrom, chartTo, setChartTo, onCreateSale, onCreateService, canCreateSale, canCreateService, canViewSales, canViewServices, canViewCustomers, canOpenSales, canOpenServices, canOpenReady, canOpenCustomers, onSeeSales, onSeeServices, onSeeReady, onCustomer }: {
   data: WorkspaceData; period: ChartPeriod; setPeriod: (period: ChartPeriod) => void;
   revenuePeriod: RevenuePeriod; setRevenuePeriod: (period: RevenuePeriod) => void;
+  revenueFrom: string; setRevenueFrom: (value: string) => void; revenueTo: string; setRevenueTo: (value: string) => void;
   chartFrom: string; setChartFrom: (value: string) => void; chartTo: string; setChartTo: (value: string) => void;
   onCreateSale: () => void; onCreateService: () => void; canCreateSale: boolean; canCreateService: boolean;
   canViewSales: boolean; canViewServices: boolean; canViewCustomers: boolean;
@@ -1818,7 +1843,7 @@ function Dashboard({ data, period, setPeriod, revenuePeriod, setRevenuePeriod, c
   // refund date (not the original service intake date).
   const periodRefunds = data.services.flatMap((service) =>
     (service.refunds ?? [])
-      .filter((refund) => isInRevenuePeriod(refund.date, revenuePeriod))
+      .filter((refund) => isInRevenuePeriod(refund.date, revenuePeriod, revenueFrom, revenueTo))
       .map((refund) => ({ customerName: service.customerName, amount: refund.amount })),
   );
   const refundAmount = periodRefunds.reduce((sum, refund) => sum + refund.amount, 0);
@@ -1829,7 +1854,7 @@ function Dashboard({ data, period, setPeriod, revenuePeriod, setRevenuePeriod, c
     { label: "Total service jobs", value: String(data.services.length), icon: ClipboardList, accent: "violet", note: "All-time service jobs" },
     { label: "Pending service jobs", value: String(pending), icon: Clock3, accent: "amber", note: "Received or in progress" },
     { label: "Ready for delivery", value: String(readyJobs.length), icon: CheckCircle2, accent: "green", note: "Awaiting customer pickup" },
-    { label: "Refunds", value: money(refundAmount), icon: CreditCard, accent: "rose", note: `${refundCount} ${refundCount === 1 ? "customer" : "customers"} refunded · ${revenuePeriod}` },
+    { label: "Refunds", value: money(refundAmount), icon: CreditCard, accent: "rose", note: `${refundCount} ${refundCount === 1 ? "customer" : "customers"} refunded · ${revenuePeriodLabel(revenuePeriod, revenueFrom, revenueTo)}` },
     { label: "Total customers", value: String(data.customers.length), icon: Users, accent: "blue", note: "In your directory" },
     { label: "Outstanding", value: money(outstanding), icon: ArrowUpRight, accent: "rose", note: "Across sales & services" },
   ];
@@ -1846,7 +1871,7 @@ function Dashboard({ data, period, setPeriod, revenuePeriod, setRevenuePeriod, c
       <PageHeader eyebrow={new Date().toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata", weekday: "long", day: "numeric", month: "long" }).toUpperCase()} title="Good morning, welcome back" description="Here’s how things are looking at your shop today.">
         {canCreateService && <Button variant="secondary" onClick={onCreateService}><Wrench size={16} /> New service</Button>}{canCreateSale && <Button onClick={onCreateSale}><Plus size={17} /> Create a sale</Button>}
       </PageHeader>
-      {(canViewSales || canViewServices) && <RevenueAnalytics data={data} period={revenuePeriod} onPeriodChange={setRevenuePeriod} canViewSales={canViewSales} canViewServices={canViewServices} />}
+      {(canViewSales || canViewServices) && <RevenueAnalytics data={data} period={revenuePeriod} onPeriodChange={setRevenuePeriod} customFrom={revenueFrom} customTo={revenueTo} onFromChange={setRevenueFrom} onToChange={setRevenueTo} canViewSales={canViewSales} canViewServices={canViewServices} />}
       <div className="metrics-grid">{visibleMetrics.map(({ label, value, icon: Icon, accent, note }) =>
         <div className="metric-card" key={label}><div className="metric-top"><span>{label}</span><span className={`metric-icon ${accent}`}><Icon size={17} /></span></div><strong>{value}</strong><div className="metric-note"><span>{note}</span></div></div>)}</div>
       <div className="dashboard-grid">
@@ -4699,10 +4724,14 @@ function EditServiceModal({
   );
 }
 
-function ReportsPage({ data, revenuePeriod, setRevenuePeriod, canViewSales, canViewServices }: {
+function ReportsPage({ data, revenuePeriod, setRevenuePeriod, revenueFrom, setRevenueFrom, revenueTo, setRevenueTo, canViewSales, canViewServices }: {
   data: WorkspaceData;
   revenuePeriod: RevenuePeriod;
   setRevenuePeriod: (period: RevenuePeriod) => void;
+  revenueFrom: string;
+  setRevenueFrom: (value: string) => void;
+  revenueTo: string;
+  setRevenueTo: (value: string) => void;
   canViewSales: boolean;
   canViewServices: boolean;
 }) {
@@ -4797,11 +4826,11 @@ function ReportsPage({ data, revenuePeriod, setRevenuePeriod, canViewSales, canV
   };
   return <>
     <PageHeader eyebrow="BUSINESS INSIGHTS" title="Reports" description="A clear picture of sales, services, and the money collected."><Button variant="secondary" onClick={exportServicesPdf}><Download size={15} /> Export services PDF</Button><Button variant="secondary" onClick={exportCsv}><Download size={15} /> Export CSV</Button></PageHeader>
-    <RevenueAnalytics data={data} period={revenuePeriod} onPeriodChange={setRevenuePeriod} canViewSales={canViewSales} canViewServices={canViewServices} />
+    <RevenueAnalytics data={data} period={revenuePeriod} onPeriodChange={setRevenuePeriod} customFrom={revenueFrom} customTo={revenueTo} onFromChange={setRevenueFrom} onToChange={setRevenueTo} canViewSales={canViewSales} canViewServices={canViewServices} />
     <section className="panel report-filter"><div><strong>Report period</strong><span>Choose a date range for your records.</span></div><div className="date-range"><label>From<input className="input" type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label><ArrowRight size={15} /><label>To<input className="input" type="date" value={to} onChange={(event) => setTo(event.target.value)} /></label><button className="text-link" onClick={() => { setFrom(""); setTo(""); }}>Clear</button></div></section>
     <div className="report-metrics">{[{ label: "Sales billed", value: money(salesTotal), note: `${filteredSales.length} invoices`, icon: CreditCard }, { label: "Service revenue", value: money(filteredServices.reduce((sum, item) => sum + item.serviceAmount - item.discount, 0)), note: `${filteredServices.length} jobs`, icon: Wrench }, { label: "Collected", value: money(collected), note: "Sales & service payments", icon: CheckCircle2 }, { label: "Outstanding", value: money(due), note: "Remaining balances", icon: Clock3 }].map(({ label, value, note, icon: Icon }) => <div className="panel report-metric" key={label}><span className="metric-icon blue"><Icon size={17} /></span><span>{label}<strong>{value}</strong><small>{note}</small></span></div>)}</div>
     <div className="reports-grid"><section className="panel report-chart-panel"><div className="panel-heading"><div><h2>Revenue over time</h2><p>Filtered sales, service, and vendor service totals</p></div></div>{filteredSales.length + filteredServices.length + filteredVendorServices.length ? <div className="chart-wrap"><ResponsiveContainer width="100%" height="100%"><AreaChart data={chartForPeriod({ ...EMPTY_DATA, sales: filteredSales, services: filteredServices, vendorServices: filteredVendorServices }, "Month")}><CartesianGrid stroke="#eef1f6" strokeDasharray="3 5" vertical={false} /><XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fontSize: 16, fill: "#98a1b3" }} /><YAxis axisLine={false} tickLine={false} tick={{ fontSize: 16, fill: "#98a1b3" }} /><Tooltip formatter={(value) => money(Number(value))} /><Area type="monotone" dataKey="sales" name="Sales" stroke="#4777f5" fill="#4777f5" fillOpacity={0.12} /><Area type="monotone" dataKey="services" name="Services" stroke="#22ad94" fill="#22ad94" fillOpacity={0.12} /><Area type="monotone" dataKey="vendorServices" name="Vendor services" stroke="#8c71e8" fill="#8c71e8" fillOpacity={0.12} /></AreaChart></ResponsiveContainer></div> : <EmptyState icon={BarChart3} title="Your reports will grow with you" detail="Add sales and service jobs to see your revenue trends." />}</section><section className="panel report-status-panel"><div className="panel-heading"><div><h2>Service status</h2><p>Jobs by current stage</p></div></div>{(["Received", "In progress", "Ready", "Returned"] as ServiceStatus[]).map((status) => { const count = filteredServices.filter((service) => service.status === status).length; const ratio = filteredServices.length ? count / filteredServices.length * 100 : 0; return <div className="report-status" key={status}><div><span>{serviceStatusLabel(status)}</span><strong>{count}</strong></div><div className="progress-track"><i className={`progress-${statusClass(status)}`} style={{ width: `${ratio}%` }} /></div></div>; })}</section></div>
-    {canViewServices && <VendorAnalytics data={data} period={revenuePeriod} />}
+    {canViewServices && <VendorAnalytics data={data} period={revenuePeriod} customFrom={revenueFrom} customTo={revenueTo} />}
   </>;
 }
 
@@ -5097,7 +5126,7 @@ function NotRepairedModal({ service, refundable, onCancel, onSave }: {
   const [customerName, setCustomerName] = useState(service.customerName);
   const [remarks, setRemarks] = useState("Product could not be repaired.");
   const [refund, setRefund] = useState(String(refundable));
-  const [error, setError] = useState("");
+  const [error, setError] = useState(""); 
   const [saving, setSaving] = useState(false);
   const submit = async (event: FormEvent) => {
     event.preventDefault();
