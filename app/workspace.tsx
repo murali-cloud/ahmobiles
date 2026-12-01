@@ -2497,16 +2497,17 @@ function ServicesPage({ services, vendors, search, onSearch, onCreate, onView, o
     const pageHeight = pdf.internal.pageSize.getHeight();
     const margin = 10;
     const columns = [
-      { title: "SERVICE BILL NO.", width: 25 },
-      { title: "IN DATE", width: 19 },
-      { title: "IN CUSTOMER NAME", width: 28 },
-      { title: "MOBILE WITH MODEL", width: 32 },
-      { title: "CUSTOMER NUMBER", width: 25 },
-      { title: "VENDOR", width: 22 },
-      { title: "STATUS", width: 20 },
-      { title: "DELIVERY DATE", width: 21 },
-      { title: "DELIVERY CUSTOMER", width: 31 },
-      { title: "SERVICE CHARGE", width: 23 },
+      { title: "SERVICE BILL NO.", width: 24 },
+      { title: "IN DATE", width: 18 },
+      { title: "IN CUSTOMER NAME", width: 26 },
+      { title: "MOBILE WITH MODEL", width: 29 },
+      { title: "FAULT", width: 32 },
+      { title: "CUSTOMER NUMBER", width: 24 },
+      { title: "VENDOR", width: 20 },
+      { title: "STATUS", width: 19 },
+      { title: "DELIVERY DATE", width: 20 },
+      { title: "DELIVERY CUSTOMER", width: 27 },
+      { title: "SERVICE CHARGE", width: 22 },
     ];
     const tableWidth = columns.reduce((sum, column) => sum + column.width, 0);
     const orderedServices = filtered;
@@ -2526,6 +2527,7 @@ function ServicesPage({ services, vendors, search, onSearch, onCreate, onView, o
         dateLabel(service.inDate),
         service.customerName,
         deviceLabel(service),
+        service.reportedFault || "—",
         service.contactNumber,
         vendorNames.get(service.vendorId ?? "") || "—",
         serviceStatusLabel(service.status),
@@ -3537,14 +3539,15 @@ function ServiceVendorsPage({ vendors, vendorServices, search, onSearch, selecte
       const pageHeight = pdf.internal.pageSize.getHeight();
       const margin = 10;
       const columns = [
-        { title: "SERVICE BILL NO.", width: 27 },
-        { title: "IN DATE", width: 19 },
-        { title: "IN CUSTOMER", width: 31 },
-        { title: "PRODUCT", width: 34 },
-        { title: "CUSTOMER NUMBER", width: 27 },
-        { title: "STATUS", width: 23 },
+        { title: "SERVICE BILL NO.", width: 25 },
+        { title: "IN DATE", width: 18 },
+        { title: "IN CUSTOMER", width: 29 },
+        { title: "PRODUCT", width: 31 },
+        { title: "FAULT", width: 35 },
+        { title: "CUSTOMER NUMBER", width: 26 },
+        { title: "STATUS", width: 22 },
         { title: "DELIVERY DATE", width: 20 },
-        { title: "OUT CUSTOMER", width: 32 },
+        { title: "OUT CUSTOMER", width: 29 },
         { title: "SERVICE CHARGE", width: 22 },
       ];
       const tableWidth = columns.reduce((total, column) => total + column.width, 0);
@@ -3562,6 +3565,7 @@ function ServiceVendorsPage({ vendors, vendorServices, search, onSearch, selecte
           dateLabel(service.inDate),
           service.customerName,
           vendorServiceProduct(service),
+          service.fault || "—",
           service.customerNumber,
           service.returnOutcome === "Not repaired" ? "Refund" : (service.status === "Returned" ? "Delivered" : service.status),
           service.deliveryDate ? dateLabel(service.deliveryDate) : "—",
