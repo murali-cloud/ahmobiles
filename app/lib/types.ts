@@ -3,7 +3,7 @@ export type ServiceStatus = "Received" | "In progress" | "Ready" | "Returned";
 export type ServiceRefund = { id: string; amount: number; date: string; notes?: string };
 
 export const EMPLOYEE_MODULES = [
-  { key: "overview", label: "Overview" }, { key: "sales", label: "Sales" },
+  { key: "overview", label: "Dashboard" }, { key: "sales", label: "Sales" },
   { key: "services", label: "Services" }, { key: "vendors", label: "Service vendors" },
   { key: "ready", label: "Ready for delivery" }, { key: "customers", label: "Customers" },
   { key: "reports", label: "Reports" }, { key: "settings", label: "Shop settings" },

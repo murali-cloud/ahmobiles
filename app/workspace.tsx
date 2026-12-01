@@ -37,7 +37,7 @@ const BRAND_LOGO_PATH = "/ah-mobiles-logo.png";
 const AUTH_BRAND_LOGO_PATH = "/ah-mobiles-logo-nav.png";
 
 const NAV = [
-  { label: "Overview", href: "/dashboard", icon: LayoutDashboard },
+  { label: "Dashboard", href: "/dashboard", icon: LayoutDashboard },
   { label: "Sales", href: "/sales", icon: CreditCard },
   { label: "Services", href: "/services", icon: Wrench },
   // { label: "Ready for delivery", href: "/services/ready", icon: CheckCircle2 },
@@ -512,7 +512,7 @@ export default function Workspace() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [globalSearch, setGlobalSearch] = useState("");
   const [period, setPeriod] = useState<ChartPeriod>("Week");
-  const [revenuePeriod, setRevenuePeriod] = useState<RevenuePeriod>("This month");
+  const [revenuePeriod, setRevenuePeriod] = useState<RevenuePeriod>("Today");
   const [revenueFrom, setRevenueFrom] = useState("");
   const [revenueTo, setRevenueTo] = useState("");
   const [chartFrom, setChartFrom] = useState("");
@@ -1686,7 +1686,7 @@ function routeTitle(route: string, subroute: string): string {
   if (route === "customers") return subroute ? "Customer details" : "Customers";
   if (route === "reports") return "Reports";
   if (route === "settings") return "Settings";
-  return "Overview";
+  return "Dashboard";
 }
 
 function AuthLoading() {
@@ -1758,10 +1758,10 @@ function RevenueAnalytics({ data, period, onPeriodChange, customFrom = "", custo
     ? data.sales.filter((sale) => isInRevenuePeriod(sale.invoiceDate, period, customFrom, customTo))
     : [];
   const periodServices = canViewServices
-    ? data.services.filter((service) => isInRevenuePeriod(service.inDate, period, customFrom, customTo))
+    ? data.services.filter((service) => isInRevenuePeriod(service.deliveryOutDate || service.inDate, period, customFrom, customTo))
     : [];
   const periodVendorServices = canViewServices
-    ? data.vendorServices.filter((service) => isInRevenuePeriod(service.inDate, period, customFrom, customTo))
+    ? data.vendorServices.filter((service) => isInRevenuePeriod(service.deliveryDate || service.inDate, period, customFrom, customTo))
     : [];
   const periodText = revenuePeriodLabel(period, customFrom, customTo);
 
@@ -1808,7 +1808,7 @@ function VendorAnalytics({ data, period, customFrom = "", customTo = "", maxRows
   customTo?: string;
   maxRows?: number;
 }) {
-  const periodServices = data.vendorServices.filter((service) => isInRevenuePeriod(service.inDate, period, customFrom, customTo));
+  const periodServices = data.vendorServices.filter((service) => isInRevenuePeriod(service.deliveryDate || service.inDate, period, customFrom, customTo));
   const analytics = data.vendors.map((vendor) => {
     const records = periodServices.filter((service) => service.vendorId === vendor.id);
     return {
@@ -1936,13 +1936,13 @@ function chartForPeriod(data: WorkspaceData, period: "Week" | "Month" | "Year") 
         : d.getFullYear() === date.getFullYear();
     }).reduce((sum, item) => sum + item.finalAmount, 0);
     const services = data.services.filter((item) => {
-      const d = new Date(item.inDate);
+      const d = new Date(item.deliveryOutDate || item.inDate);
       return period === "Week" ? d.toDateString() === date.toDateString()
         : period === "Month" ? d.getMonth() === date.getMonth() && d.getFullYear() === date.getFullYear()
         : d.getFullYear() === date.getFullYear();
     }).reduce((sum, item) => sum + serviceNetRevenue(item), 0);
     const vendorServices = data.vendorServices.filter((item) => {
-      const d = new Date(item.inDate);
+      const d = new Date(item.deliveryDate || item.inDate);
       return period === "Week" ? d.toDateString() === date.toDateString()
         : period === "Month" ? d.getMonth() === date.getMonth() && d.getFullYear() === date.getFullYear()
         : d.getFullYear() === date.getFullYear();
@@ -1983,13 +1983,13 @@ function chartForCustomRange(data: WorkspaceData, from: string, to: string) {
     if (bucket) bucket.sales += sale.finalAmount;
   }
   for (const service of data.services) {
-    const date = service.inDate.slice(0, 10);
+    const date = (service.deliveryOutDate || service.inDate).slice(0, 10);
     if (date < from || date > to) continue;
     const bucket = totals.get(keyForDate(new Date(`${date}T00:00:00`)));
     if (bucket) bucket.services += serviceNetRevenue(service);
   }
   for (const service of data.vendorServices) {
-    const date = service.inDate.slice(0, 10);
+    const date = (service.deliveryDate || service.inDate).slice(0, 10);
     if (date < from || date > to) continue;
     const bucket = totals.get(keyForDate(new Date(`${date}T00:00:00`)));
     if (bucket) bucket.vendorServices += service.serviceCharge;
