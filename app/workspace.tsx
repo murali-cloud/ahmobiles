@@ -1743,6 +1743,154 @@ function AccessDenied() {
   return <div className="panel"><EmptyState icon={ShieldCheck} title="Access not granted" detail="Ask your shop administrator to enable this module or permission." /></div>;
 }
 
+function DateRangePickerModal({ initialFrom, initialTo, onClose, onSave }: {
+  initialFrom: string;
+  initialTo: string;
+  onClose: () => void;
+  onSave: (from: string, to: string) => void;
+}) {
+  const today = dateInputValue();
+  const [draftFrom, setDraftFrom] = useState(initialFrom);
+  const [draftTo, setDraftTo] = useState(initialTo);
+  const [manualMode, setManualMode] = useState(false);
+  const activeMonthRef = useRef<HTMLDivElement | null>(null);
+
+  const months = useMemo(() => {
+    const base = new Date(`${today.slice(0, 7)}-01T12:00:00`);
+    const list: Array<{ year: number; month: number; key: string; label: string; leadingEmpty: number; days: string[] }> = [];
+    for (let offset = -12; offset <= 2; offset += 1) {
+      const d = new Date(base.getFullYear(), base.getMonth() + offset, 1, 12, 0, 0);
+      const year = d.getFullYear();
+      const month = d.getMonth();
+      const key = `${year}-${String(month + 1).padStart(2, "0")}`;
+      const label = new Intl.DateTimeFormat("en-US", { month: "long", year: "numeric" }).format(d);
+      const leadingEmpty = new Date(year, month, 1).getDay();
+      const daysInMonth = new Date(year, month + 1, 0).getDate();
+      const days = Array.from({ length: daysInMonth }, (_, i) => `${key}-${String(i + 1).padStart(2, "0")}`);
+      list.push({ year, month, key, label, leadingEmpty, days });
+    }
+    return list;
+  }, [today]);
+
+  const targetMonthKey = (draftFrom || today).slice(0, 7);
+
+  useEffect(() => {
+    if (!manualMode && activeMonthRef.current) {
+      activeMonthRef.current.scrollIntoView({ block: "center" });
+    }
+  }, [manualMode]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const formatShort = (iso: string) =>
+    new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }).format(new Date(`${iso}T12:00:00`));
+
+  const rangeTitle = draftFrom && draftTo
+    ? `${formatShort(draftFrom)} – ${formatShort(draftTo)}`
+    : draftFrom
+      ? `${formatShort(draftFrom)} – End date`
+      : "Start date – End date";
+
+  const handleDayClick = (iso: string) => {
+    if (!draftFrom || (draftFrom && draftTo)) {
+      setDraftFrom(iso);
+      setDraftTo("");
+    } else if (iso < draftFrom) {
+      setDraftFrom(iso);
+      setDraftTo("");
+    } else {
+      setDraftTo(iso);
+    }
+  };
+
+  const handleSave = () => {
+    if (!draftFrom) return;
+    const finalTo = draftTo && draftTo >= draftFrom ? draftTo : draftFrom;
+    onSave(draftFrom, finalTo);
+  };
+
+  return (
+    <div className="modal-backdrop drp-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <div className="drp-modal" role="dialog" aria-modal="true" aria-label="Select date range">
+        <div className="drp-topbar">
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close date range picker">
+            <X size={20} />
+          </button>
+          <div className="drp-actions">
+            <button type="button" className="icon-btn" onClick={() => setManualMode((v) => !v)} aria-label={manualMode ? "Switch to calendar" : "Enter dates manually"} title={manualMode ? "Switch to calendar" : "Enter dates manually"}>
+              {manualMode ? <Calendar size={18} /> : <Pencil size={18} />}
+            </button>
+            <button type="button" className="drp-save-btn" disabled={!draftFrom} onClick={handleSave}>
+              Save
+            </button>
+          </div>
+        </div>
+        <div className="drp-header">
+          <span className="drp-eyebrow">Select range</span>
+          <strong className="drp-title">{rangeTitle}</strong>
+        </div>
+
+        {manualMode ? (
+          <div className="drp-manual">
+            <FormField label="Start date">
+              <input className="input" type="date" value={draftFrom} onChange={(event) => setDraftFrom(event.target.value)} />
+            </FormField>
+            <FormField label="End date">
+              <input className="input" type="date" value={draftTo} min={draftFrom || undefined} onChange={(event) => setDraftTo(event.target.value)} />
+            </FormField>
+          </div>
+        ) : (
+          <>
+            <div className="drp-weekdays" aria-hidden="true">
+              {["S", "M", "T", "W", "T", "F", "S"].map((day, idx) => <span key={idx}>{day}</span>)}
+            </div>
+            <div className="drp-scroll">
+              {months.map((m) => (
+                <div key={m.key} ref={m.key === targetMonthKey ? activeMonthRef : undefined} className="drp-month">
+                  <h3>{m.label}</h3>
+                  <div className="drp-grid">
+                    {Array.from({ length: m.leadingEmpty }, (_, i) => <div key={`empty-${i}`} className="drp-day-cell" />)}
+                    {m.days.map((iso) => {
+                      const isStart = iso === draftFrom;
+                      const isEnd = Boolean(draftTo && iso === draftTo);
+                      const isSingle = isStart && (!draftTo || draftTo === draftFrom);
+                      const isInRange = Boolean(draftFrom && draftTo && iso > draftFrom && iso < draftTo);
+                      const isToday = iso === today;
+                      const dayNum = Number(iso.slice(8, 10));
+                      return (
+                        <div
+                          key={iso}
+                          className={`drp-day-cell${isInRange ? " in-range" : ""}${isStart ? " range-start" : ""}${isEnd ? " range-end" : ""}${isSingle ? " range-single" : ""}`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleDayClick(iso)}
+                            className={`drp-day-btn${isStart || isEnd ? " selected" : ""}${isToday ? " today" : ""}`}
+                            aria-label={iso}
+                            aria-pressed={isStart || isEnd}
+                          >
+                            {dayNum}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function RevenueAnalytics({ data, period, onPeriodChange, customFrom = "", customTo = "", onFromChange, onToChange, canViewSales = true, canViewServices = true }: {
   data: WorkspaceData;
   period: RevenuePeriod;
@@ -1754,6 +1902,7 @@ function RevenueAnalytics({ data, period, onPeriodChange, customFrom = "", custo
   canViewSales?: boolean;
   canViewServices?: boolean;
 }) {
+  const [pickerOpen, setPickerOpen] = useState(false);
   const periodSales = canViewSales
     ? data.sales.filter((sale) => isInRevenuePeriod(sale.invoiceDate, period, customFrom, customTo))
     : [];
@@ -1791,8 +1940,8 @@ function RevenueAnalytics({ data, period, onPeriodChange, customFrom = "", custo
   ];
 
   return <section className="panel revenue-analytics-panel">
-    <div className="panel-heading"><div><h2>Revenue analytics</h2><p>Revenue for the selected period</p></div><div className="heading-actions"><label className="select-wrap"><span>Period</span><select aria-label="Revenue analytics period" value={period} onChange={(event) => onPeriodChange(event.target.value as RevenuePeriod)}>{REVENUE_PERIODS.map((option) => <option key={option}>{option}</option>)}</select><ChevronDown size={14} /></label><Button variant={period === "Custom" ? "primary" : "secondary"} onClick={() => onPeriodChange(period === "Custom" ? "Today" : "Custom")}><Calendar size={15} /> Custom date</Button></div></div>
-    {period === "Custom" && <div className="date-range dashboard-date-range"><label>From<input aria-label="Revenue from date" className="input" type="date" value={customFrom} onChange={(event) => onFromChange?.(event.target.value)} /></label><ArrowRight size={15} /><label>To<input aria-label="Revenue to date" className="input" type="date" value={customTo} onChange={(event) => onToChange?.(event.target.value)} /></label><button className="text-link" type="button" onClick={() => { onFromChange?.(""); onToChange?.(""); }}>Clear</button></div>}
+    <div className="panel-heading"><div><h2>Revenue analytics</h2><p>Revenue for the selected period</p></div><div className="heading-actions"><label className="select-wrap"><span>Period</span><select aria-label="Revenue analytics period" value={period} onChange={(event) => { const next = event.target.value as RevenuePeriod; onPeriodChange(next); if (next === "Custom") setPickerOpen(true); }}>{REVENUE_PERIODS.map((option) => <option key={option}>{option}</option>)}</select><ChevronDown size={14} /></label><Button variant={period === "Custom" ? "primary" : "secondary"} onClick={() => setPickerOpen(true)}><Calendar size={15} /> {period === "Custom" && customFrom ? revenuePeriodLabel(period, customFrom, customTo) : "Custom date"}</Button></div></div>
+    {pickerOpen && <DateRangePickerModal initialFrom={customFrom} initialTo={customTo} onClose={() => setPickerOpen(false)} onSave={(from, to) => { onFromChange?.(from); onToChange?.(to); onPeriodChange("Custom"); setPickerOpen(false); }} />}
     {(canViewSales || canViewServices) && <div className="report-metrics revenue-completion-metrics">
       <div className="panel report-metric"><span className="metric-icon green"><CheckCircle2 size={17} /></span><span>Complete Revenue<strong>{money(completeRevenue)}</strong><small>Payments received · {periodText}</small></span></div>
       <div className="panel report-metric"><span className="metric-icon amber"><Clock3 size={17} /></span><span>Pending Revenue<strong>{money(pendingRevenue)}</strong><small>Outstanding balance · {periodText}</small></span></div>
